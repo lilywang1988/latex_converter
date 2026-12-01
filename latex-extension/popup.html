@@ -74,13 +74,30 @@
     .active-key-pill .key-name { color: var(--green); font-weight: 700; }
     .add-key-form { display: none; flex-direction: column; gap: 6px; padding: 9px; background: var(--bg); border: 1px solid var(--border2); border-radius: 7px; }
     .add-key-form.open { display: flex; }
-    .add-key-form-label { font-size: 10px; color: var(--muted); font-weight: 600; letter-spacing: 0.5px; }
+    .add-key-form-label { font-size: 10px; color: var(--muted); font-weight: 600; letter-spacing: 0.5px; margin-top: 2px; }
     .add-key-form-row { display: flex; gap: 6px; }
     input[type="text"], input[type="password"] {
       background: var(--surface); border: 1px solid var(--border); border-radius: 7px;
       color: var(--text); font-size: 12px; padding: 7px 10px; outline: none; transition: border-color 0.2s; font-family: inherit;
     }
     input:focus { border-color: var(--accent); }
+    select.form-select {
+      width: 100%; background: var(--surface); border: 1px solid var(--border); border-radius: 7px;
+      color: var(--text); font-size: 12px; padding: 7px 9px; outline: none; cursor: pointer; font-family: inherit;
+    }
+    select.form-select:focus { border-color: var(--accent); }
+    select.form-select option, select.form-select optgroup { background: #1a1a2e; color: var(--text); }
+    select.form-select option:disabled { color: var(--muted); }
+    input#newKeyModel { width: 100%; font-family: 'Consolas', 'Menlo', monospace; font-size: 11px; }
+    .optional { font-weight: 400; color: var(--muted); letter-spacing: 0; }
+    .provider-hint { font-size: 10px; color: var(--muted2); line-height: 1.5; margin-top: -2px; }
+    .provider-hint a { color: var(--accent); text-decoration: none; }
+    .provider-hint a:hover { text-decoration: underline; }
+    .provider-hint .cap { display: inline-block; font-size: 9px; font-weight: 700; padding: 0 5px; border-radius: 4px; margin-right: 4px; }
+    .provider-hint .cap.yes { color: var(--green); background: rgba(74,222,128,0.1); }
+    .provider-hint .cap.no { color: #fbbf24; background: rgba(251,191,36,0.1); }
+    .form-warning { font-size: 10px; color: #fbbf24; line-height: 1.5; display: none; }
+    .form-warning.visible { display: block; }
     input#newKeyName { width: 100px; flex: none; }
     input#newKeyValue { flex: 1; font-family: 'Consolas', 'Menlo', monospace; }
     .btn-save {
@@ -237,11 +254,17 @@
         <span class="dot"></span>Using <span class="key-name" id="activeKeyName"></span>
       </div>
       <div class="add-key-form" id="addKeyForm">
+        <div class="add-key-form-label">PROVIDER</div>
+        <select id="newKeyProvider" class="form-select"></select>
+        <div class="provider-hint" id="providerHint"></div>
         <div class="add-key-form-label">NICKNAME &amp; KEY</div>
         <div class="add-key-form-row">
           <input type="text" id="newKeyName" placeholder="e.g. Personal" maxlength="24" />
-          <input type="password" id="newKeyValue" placeholder="sk-ant-…" autocomplete="off" style="flex:1" />
+          <input type="password" id="newKeyValue" placeholder="Paste API key" autocomplete="off" spellcheck="false" style="flex:1" />
         </div>
+        <div class="add-key-form-label">MODEL <span class="optional">(optional — leave blank for default)</span></div>
+        <input type="text" id="newKeyModel" placeholder="default" autocomplete="off" spellcheck="false" />
+        <div class="form-warning" id="keyFormWarning"></div>
         <div class="add-key-form-row">
           <button class="btn-save" id="saveNewKey">Save</button>
           <button class="btn-cancel" id="cancelAddKey">Cancel</button>
@@ -332,6 +355,7 @@
     </div>
 
   </div>
+  <script src="providers.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

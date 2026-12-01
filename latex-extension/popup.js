@@ -3,8 +3,10 @@
 const $ = id => document.getElementById(id);
 
 const state = {
-  table:   { base64: null, mediaType: 'image/png', history: [] },
-  formula: { base64: null, mediaType: 'image/png', history: [] }
+  // historyId: id of the saved "Recent Requests" entry this conversation belongs to,
+  // so follow-up refinements update that entry rather than whichever is newest.
+  table:   { base64: null, mediaType: 'image/png', history: [], historyId: null },
+  formula: { base64: null, mediaType: 'image/png', history: [], historyId: null }
 };
 let activeTab = 'table';
 
@@ -12,7 +14,9 @@ const MAX_HISTORY = 3;
 const SK = { mathInput: 'saved_mathInput', history: 'saved_requests' };
 
 // ── Style + fidelity rules baked into every prompt ───────────────────────────
-const TABLE_STYLE = `Fidelity rules (highest priority):
+// String.raw keeps every backslash literal, so "\leq" reaches the model as \leq.
+// (In a plain template string "\leq" becomes "leq" and "\frac" becomes a form feed + "rac".)
+const TABLE_STYLE = String.raw`Fidelity rules (highest priority):
 - Reproduce EVERY cell value, row, and column exactly as seen in the image — do not skip, merge, or rename any content
 - Match the exact number of columns and rows from the image
 - Preserve all column alignment (left, center, right) as observed in the image
@@ -25,22 +29,22 @@ Math protection rules (apply always):
 - Examples: $\leq 305$, $(305, 817]$, $> 1969$, $x^2$, $\frac{a}{b}$
 
 Formatting rules (apply always):
-- Use \\\\ to separate rows and columns.
-- Use \\hline for horizontal rules that are present and | for column separators that are present in the image. Note gray color separators in the images are not considered to be present. 
+- Use & to separate columns and end every row with \\
+- Use \hline for horizontal rules that are present and | for column separators that are present in the image. Note gray color separators in the images are not considered to be present.
   Only black color of table separators are considered to be present.
   Do NOT show the separators of columns or rows if they are not present in the images.
-- Ensure that the table structure and font formatting exactly match the input images. 
+- Ensure that the table structure and font formatting exactly match the input images.
   This includes correctly applying styles such as bold and italic wherever they appear in the original.
-- Ensure the colors are matching too. You may import \\usepackage[dvipsnames]{xcolor} and add a comment (starting with \%)
+- Ensure the colors are matching too. You may import \usepackage[dvipsnames]{xcolor} and add a comment (starting with %)
   that this need to be added to the preamble.
-  For example, you may set "red text" in red color following \\textcolor{red}{red text}.
-- Use \\begin{table}[h!]\\centering ... \\caption{}\\end{table} outer wrapper
-- Inside the wrapper use \\begin{tabular}{...} ... \\end{tabular}
+  For example, you may set "red text" in red color following \textcolor{red}{red text}.
+- Use \begin{table}[h!]\centering ... \caption{}\end{table} outer wrapper
+- Inside the wrapper use \begin{tabular}{...} ... \end{tabular}
 - Do NOT use booktabs, longtable, or any non-standard packages`;
 
-const FORMULA_STYLE = `Fidelity rules (highest priority):
+const FORMULA_STYLE = String.raw`Fidelity rules (highest priority):
 - Reproduce the formula EXACTLY as shown — every symbol, subscript, superscript, operator, and limit must match the image precisely
-- - Make sure the style and format of the formulas are consistent with the input images.
+- Make sure the style and format of the formulas are consistent with the input images.
 - Preserve the exact structure: fractions, integrals, sums, products, matrices, etc. must mirror the image layout
 - Do not simplify, rearrange, or omit any part of the expression
 
@@ -50,10 +54,10 @@ Math protection rules (apply always):
 - Examples: $x$, $\leq 0$, $\alpha$, $f(x) = x^2$
 
 Formatting rules (apply always):
-- Wrap standalone display equations in \\begin{equation} ... \\end{equation}
-- Use \\begin{align} for multi-line or multiple equations, aligning on & at the = sign
+- Wrap standalone display equations in \begin{equation} ... \end{equation}
+- Use \begin{align} for multi-line or multiple equations, aligning on & at the = sign
 - Use $ ... $ for inline math fragments within text
-- Use \\begin{cases} for piecewise expressions
+- Use \begin{cases} for piecewise expressions
 - Use standard amsmath environments only; never use bare $$ delimiters for display math`;
 
 // ── Init ──────────────────────────────────────────────────────────────────────
@@ -125,6 +129,19 @@ async function addToHistory(tab, latex, summary) {
   };
   await chrome.storage.local.set({ [SK.history]: [entry, ...existing].slice(0, MAX_HISTORY) });
   await renderHistory();
+  return entry.id;
+}
+
+// Update the LaTeX of one saved entry. If it has since been pushed out of the
+// list (only MAX_HISTORY are kept), there is nothing to update.
+async function updateHistoryEntry(id, latex) {
+  if (id == null) return;
+  const { [SK.history]: items = [] } = await chrome.storage.local.get(SK.history);
+  const entry = items.find(i => i.id === id);
+  if (!entry) return;
+  entry.latex = latex;
+  await chrome.storage.local.set({ [SK.history]: items });
+  await renderHistory();
 }
 
 async function renderHistory() {
@@ -155,31 +172,57 @@ async function renderHistory() {
         { role: 'user', content: `Previously converted: ${item.summary}` },
         { role: 'assistant', content: item.latex }
       ];
+      state[item.tab].historyId = item.id;
     });
     list.insertBefore(el, empty);
   });
 }
 
 // ── Key Manager ───────────────────────────────────────────────────────────────
+// Saved key shape: { id, name, value, provider, model }
+//   provider — id from providers.js (stored explicitly; never re-guessed)
+//   model    — optional override; '' means use the provider's default
+
+const LEGACY_DEFAULT_PROVIDER = 'anthropic';
+
+async function loadKeys() {
+  const { apiKeys = [], activeKeyId = null } = await chrome.storage.local.get(['apiKeys', 'activeKeyId']);
+  // Migrate keys saved before providers were stored explicitly, and drop
+  // anything malformed so one bad entry can't break the popup.
+  let changed = false;
+  const keys = (Array.isArray(apiKeys) ? apiKeys : []).filter(k => {
+    const ok = k && typeof k.id === 'string' && typeof k.value === 'string' && k.value;
+    if (!ok) changed = true;
+    return ok;
+  }).map(k => {
+    if (k.provider && getProvider(k.provider)?.supported) return k;
+    changed = true;
+    return { ...k, name: k.name || 'Key', provider: detectProviderId(k.value) || LEGACY_DEFAULT_PROVIDER, model: k.model || '' };
+  });
+  const active = keys.some(k => k.id === activeKeyId) ? activeKeyId : (keys[0]?.id || null);
+  if (changed || active !== activeKeyId) await chrome.storage.local.set({ apiKeys: keys, activeKeyId: active });
+  return { keys, activeId: active };
+}
 
 async function initKeyManager() {
-  const { apiKeys = [], activeKeyId = null } = await chrome.storage.local.get(['apiKeys', 'activeKeyId']);
-  renderKeySelect(apiKeys, activeKeyId);
-  updateActivePill(apiKeys, activeKeyId);
+  const { keys, activeId } = await loadKeys();
+  renderKeySelect(keys, activeId);
+  updateActivePill(keys, activeId);
+  renderProviderSelect();
 
   $('toggleAddKey').addEventListener('click', () => {
     const form = $('addKeyForm'), isOpen = form.classList.contains('open');
-    form.classList.toggle('open', !isOpen);
-    $('toggleAddKey').textContent = isOpen ? '+ Add Key' : '✕ Cancel';
-    if (!isOpen) $('newKeyName').focus();
+    if (isOpen) { closeAddKeyForm(); return; }
+    form.classList.add('open');
+    $('toggleAddKey').textContent = '✕ Cancel';
+    $('newKeyProvider').focus();
   });
-  $('cancelAddKey').addEventListener('click', () => {
-    $('addKeyForm').classList.remove('open');
-    $('toggleAddKey').textContent = '+ Add Key';
-    $('newKeyName').value = ''; $('newKeyValue').value = '';
-  });
+  $('cancelAddKey').addEventListener('click', closeAddKeyForm);
   $('saveNewKey').addEventListener('click', saveNewKey);
   $('newKeyValue').addEventListener('keydown', e => { if (e.key === 'Enter') saveNewKey(); });
+  $('newKeyModel').addEventListener('keydown', e => { if (e.key === 'Enter') saveNewKey(); });
+  $('newKeyProvider').addEventListener('change', () => { updateProviderHint(); checkKeyMatchesProvider(); });
+  $('newKeyValue').addEventListener('input', checkKeyMatchesProvider);
 
   $('keySelect').addEventListener('change', async () => {
     const id = $('keySelect').value; if (!id) return;
@@ -201,34 +244,134 @@ async function initKeyManager() {
   });
 }
 
-async function saveNewKey() {
-  const name = $('newKeyName').value.trim() || 'Key ' + Date.now();
-  const value = $('newKeyValue').value.trim();
-  if (!value) { showStatus('Enter an API key value.', 'error'); return; }
-  const { apiKeys = [] } = await chrome.storage.local.get('apiKeys');
-  const id = 'key_' + Date.now();
-  const updated = [...apiKeys, { id, name, value }];
-  await chrome.storage.local.set({ apiKeys: updated, activeKeyId: id });
-  renderKeySelect(updated, id); updateActivePill(updated, id);
-  $('addKeyForm').classList.remove('open'); $('toggleAddKey').textContent = '+ Add Key';
-  $('newKeyName').value = ''; $('newKeyValue').value = '';
-  showStatus(`"${name}" saved and active.`, 'success'); setTimeout(hideStatus, 2000);
+function closeAddKeyForm() {
+  $('addKeyForm').classList.remove('open');
+  $('toggleAddKey').textContent = '+ Add Key';
+  $('newKeyName').value = ''; $('newKeyValue').value = ''; $('newKeyModel').value = '';
+  $('newKeyProvider').value = 'auto';
+  updateProviderHint(); setFormWarning('');
 }
 
-function providerLabel(v) {
-  if (!v) return 'Anthropic';
-  if (v.startsWith('AIza')) return 'Gemini';
-  if (v.startsWith('sk-proj-') || (v.startsWith('sk-') && !v.startsWith('sk-ant-'))) return 'OpenAI';
-  return 'Anthropic';
+function renderProviderSelect() {
+  const sel = $('newKeyProvider'); sel.innerHTML = '';
+  const auto = document.createElement('option');
+  auto.value = 'auto'; auto.textContent = 'Auto-detect from key prefix';
+  sel.appendChild(auto);
+  const groups = {};
+  for (const p of PROVIDERS) {
+    if (!groups[p.group]) {
+      groups[p.group] = document.createElement('optgroup');
+      groups[p.group].label = p.group;
+      sel.appendChild(groups[p.group]);
+    }
+    const opt = document.createElement('option');
+    opt.value = p.id;
+    opt.textContent = p.supported ? p.name + (p.vision ? '' : '  (text only)') : p.name + '  (not supported)';
+    opt.disabled = !p.supported;
+    groups[p.group].appendChild(opt);
+  }
+  sel.value = 'auto';
+  updateProviderHint();
+}
+
+function updateProviderHint() {
+  const id = $('newKeyProvider').value;
+  const hint = $('providerHint');
+  hint.textContent = '';
+  const p = getProvider(id);
+  if (!p) {
+    hint.textContent = 'Recognises OpenAI, Anthropic, Gemini, xAI, OpenRouter, Groq, Fireworks, Hugging Face and Replicate keys. Mistral, Cohere, DeepSeek, AI21 and Together keys have no prefix — choose them from the list.';
+    $('newKeyValue').placeholder = 'Paste API key';
+    $('newKeyModel').placeholder = 'default';
+    return;
+  }
+  const cap = document.createElement('span');
+  cap.className = 'cap ' + (p.vision ? 'yes' : 'no');
+  cap.textContent = p.vision ? 'IMAGES + TEXT' : 'TEXT ONLY';
+  hint.appendChild(cap);
+  if (!p.vision) hint.appendChild(document.createTextNode('Image conversion needs a vision model; formula text works. '));
+  hint.appendChild(document.createTextNode('Default model: ' + p.model + '. '));
+  const a = document.createElement('a');
+  a.href = p.keyUrl; a.target = '_blank'; a.rel = 'noopener noreferrer';
+  a.textContent = 'Get a key ↗';
+  hint.appendChild(a);
+  $('newKeyValue').placeholder = p.keyHint || 'Paste API key';
+  $('newKeyModel').placeholder = p.model;
+}
+
+function setFormWarning(msg) {
+  const el = $('keyFormWarning');
+  el.textContent = msg; el.classList.toggle('visible', !!msg);
+}
+
+// Warn (without blocking) when a key's prefix belongs to a different provider.
+function checkKeyMatchesProvider() {
+  const chosen = $('newKeyProvider').value;
+  const { value } = sanitizeKey($('newKeyValue').value);
+  const detected = detectProviderId(value);
+  if (!value) { setFormWarning(''); return; }
+  if (chosen === 'auto') {
+    setFormWarning(detected ? 'Detected: ' + getProvider(detected).name : 'Prefix not recognised. Please choose the provider from the list.');
+    return;
+  }
+  // Bare "sk-" also matches DeepSeek, so only warn on a distinctive prefix.
+  const distinctive = detected && !(detected === 'openai' && chosen === 'deepseek');
+  if (distinctive && detected !== chosen) {
+    setFormWarning('This looks like a ' + getProvider(detected).name + ' key, not ' + getProvider(chosen).name + '.');
+  } else {
+    setFormWarning('');
+  }
+}
+
+async function saveNewKey() {
+  const { value, error } = sanitizeKey($('newKeyValue').value);
+  if (error) { showStatus(error, 'error'); return; }
+
+  let providerId = $('newKeyProvider').value;
+  if (providerId === 'auto') {
+    providerId = detectProviderId(value);
+    if (!providerId) { showStatus('Could not detect the provider from this key. Please choose it from the Provider list.', 'error'); return; }
+  }
+  const provider = getProvider(providerId);
+  if (!provider) { showStatus('Unknown provider.', 'error'); return; }
+  if (!provider.supported) { showStatus(provider.note || provider.name + ' is not supported.', 'error'); return; }
+
+  const model = $('newKeyModel').value.trim();
+  if (/\s/.test(model)) { showStatus('Model names cannot contain spaces.', 'error'); return; }
+
+  const { apiKeys = [] } = await chrome.storage.local.get('apiKeys');
+  const dup = apiKeys.find(k => k.value === value && k.provider === providerId && (k.model || '') === model);
+  if (dup) { showStatus(`This key is already saved as "${dup.name}".`, 'error'); return; }
+
+  const name = $('newKeyName').value.trim() || provider.name.replace(/\s*\(.*\)$/, '');
+  const id = 'key_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+  const updated = [...apiKeys, { id, name, value, provider: providerId, model }];
+  await chrome.storage.local.set({ apiKeys: updated, activeKeyId: id });
+  renderKeySelect(updated, id); updateActivePill(updated, id);
+  closeAddKeyForm();
+  showStatus(`"${name}" (${provider.name}) saved and active.`, 'success'); setTimeout(hideStatus, 2200);
+}
+
+function providerLabel(k) {
+  const p = getProvider(k.provider);
+  return p ? p.name.replace(/\s*\(.*\)$/, '') : 'Unknown';
+}
+
+function maskKey(v) {
+  return v.length <= 12 ? v.slice(0, 4) + '…' : v.slice(0, 8) + '…' + v.slice(-4);
 }
 
 function renderKeySelect(keys, activeId) {
   const sel = $('keySelect'); sel.innerHTML = '';
-  if (!keys.length) { sel.innerHTML = '<option value="">— no keys saved —</option>'; return; }
+  if (!keys.length) {
+    const opt = document.createElement('option');
+    opt.value = ''; opt.textContent = '— no keys saved —';
+    sel.appendChild(opt); return;
+  }
   keys.forEach(k => {
     const opt = document.createElement('option');
     opt.value = k.id;
-    opt.textContent = k.name + ' [' + providerLabel(k.value) + '] (' + k.value.slice(0, 10) + '…)';
+    opt.textContent = `${k.name} [${providerLabel(k)}${k.model ? ' · ' + k.model : ''}] (${maskKey(k.value)})`;
     if (k.id === activeId) opt.selected = true;
     sel.appendChild(opt);
   });
@@ -237,7 +380,8 @@ function renderKeySelect(keys, activeId) {
 function updateActivePill(keys, activeId) {
   const key = keys.find(k => k.id === activeId);
   if (key) {
-    $('activeKeyName').textContent = key.name + ' · ' + providerLabel(key.value);
+    const p = getProvider(key.provider);
+    $('activeKeyName').textContent = key.name + ' · ' + providerLabel(key) + ' · ' + (key.model || p?.model || '');
     $('activeKeyPill').style.display = 'flex';
   } else {
     $('activeKeyPill').style.display = 'none';
@@ -248,7 +392,18 @@ async function getActiveApiKey() {
   const { apiKeys = [], activeKeyId } = await chrome.storage.local.get(['apiKeys', 'activeKeyId']);
   const key = apiKeys.find(k => k.id === activeKeyId);
   if (!key) return null;
-  return { value: key.value, provider: detectProvider(key.value) };
+  return {
+    value: key.value,
+    provider: key.provider || detectProviderId(key.value) || LEGACY_DEFAULT_PROVIDER,
+    model: key.model || ''
+  };
+}
+
+// Returns an error string if the active key can't read images, else null.
+function visionError(keyObj) {
+  const p = getProvider(keyObj.provider);
+  if (!p || p.vision || keyObj.model) return null; // custom model: let the API decide
+  return `${p.name}'s default model (${p.model}) can't read images. Add a key for a vision-capable provider, or set a vision model for this key.`;
 }
 
 // ── Dropzone ──────────────────────────────────────────────────────────────────
@@ -313,10 +468,13 @@ async function convertTable() {
   const apiKey = await getActiveApiKey();
   if (!apiKey) { showStatus('Please add and select an API key first.', 'error'); return; }
   if (!state.table.base64) { showStatus('Please provide a table image.', 'error'); return; }
+  const vErr = visionError(apiKey);
+  if (vErr) { showStatus(vErr, 'error'); return; }
 
   setLoading('convertTable', true);
   hideOutput(); hideStatus(); hideChatSection();
   state.table.history = [];
+  state.table.historyId = null;
 
   try {
     const userContent = [
@@ -327,7 +485,7 @@ async function convertTable() {
     const latex = await callAI(apiKey, state.table.history);
     state.table.history.push({ role: 'assistant', content: latex });
     showOutput(latex); showChatSection();
-    await addToHistory('table', latex, 'table image');
+    state.table.historyId = await addToHistory('table', latex, 'table image');
   } catch (err) {
     showStatus('Error: ' + err.message, 'error');
   } finally {
@@ -343,10 +501,15 @@ async function convertFormula() {
   const hasImage = !!state.formula.base64;
   const textInput = $('mathInput').value.trim();
   if (!hasImage && !textInput) { showStatus('Please provide an image or text.', 'error'); return; }
+  if (hasImage) {
+    const vErr = visionError(apiKey);
+    if (vErr) { showStatus(vErr + (textInput ? ' Or clear the image to convert the typed text only.' : ''), 'error'); return; }
+  }
 
   setLoading('convertFormula', true);
   hideOutput(); hideStatus(); hideChatSection();
   state.formula.history = [];
+  state.formula.historyId = null;
 
   try {
     let userContent;
@@ -363,7 +526,7 @@ async function convertFormula() {
     const latex = await callAI(apiKey, state.formula.history);
     state.formula.history.push({ role: 'assistant', content: latex });
     showOutput(latex); showChatSection();
-    await addToHistory('formula', latex, hasImage ? 'formula image' : textInput.slice(0, 50));
+    state.formula.historyId = await addToHistory('formula', latex, hasImage ? 'formula image' : textInput.slice(0, 50));
   } catch (err) {
     showStatus('Error: ' + err.message, 'error');
   } finally {
@@ -378,22 +541,35 @@ async function sendChatMessage() {
   if (!apiKey) { showStatus('Please add and select an API key first.', 'error'); return; }
   const input = $('chatInput').value.trim();
   if (!input) return;
-  const history = state[activeTab].history;
+  // Capture which conversation this message belongs to before awaiting, in case
+  // the user switches tabs or opens another history item while it's in flight.
+  const tab = activeTab;
+  const history = state[tab].history;
+  const historyId = state[tab].historyId;
   if (!history.length) return;
 
-  history.push({ role: 'user', content: input });
-  appendBubble('user', input);
+  const userMsg = { role: 'user', content: input };
+  history.push(userMsg);
+  const userBubble = appendBubble('user', input);
   $('chatInput').value = ''; $('chatInput').style.height = 'auto';
   $('sendChat').disabled = true;
+  hideStatus();
   const typing = appendTyping();
   try {
     const refined = await callAI(apiKey, history);
     history.push({ role: 'assistant', content: refined });
-    typing.remove(); appendBubble('assistant', refined); showOutput(refined);
-    const { [SK.history]: items = [] } = await chrome.storage.local.get(SK.history);
-    if (items.length > 0) { items[0].latex = refined; await chrome.storage.local.set({ [SK.history]: items }); await renderHistory(); }
+    typing.remove();
+    if (state[tab].history === history && activeTab === tab) { appendBubble('assistant', refined); showOutput(refined); }
+    await updateHistoryEntry(historyId, refined);
   } catch (err) {
-    typing.remove(); appendBubble('assistant', '⚠ ' + err.message);
+    typing.remove();
+    // Roll back the unanswered message so a retry doesn't send it twice,
+    // and give the text back to the user.
+    const i = history.lastIndexOf(userMsg);
+    if (i !== -1) history.splice(i, 1);
+    userBubble.remove();
+    if (!$('chatInput').value) $('chatInput').value = input;
+    showStatus('Error: ' + err.message, 'error');
   } finally {
     $('sendChat').disabled = false;
   }
@@ -435,71 +611,223 @@ function appendTyping() {
 const esc = s => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 
 // ── API routing ───────────────────────────────────────────────────────────────
+// Internal message format is Anthropic-style:
+//   { role: 'user'|'assistant', content: string | [{type:'text',text}|{type:'image',source:{type:'base64',media_type,data}}] }
+// Each adapter translates that into its provider's wire format.
 
-function detectProvider(v) {
-  if (!v) return 'anthropic';
-  if (v.startsWith('AIza')) return 'gemini';
-  if (v.startsWith('sk-proj-') || (v.startsWith('sk-') && !v.startsWith('sk-ant-'))) return 'openai';
-  return 'anthropic';
+const REQUEST_TIMEOUT_MS = 120000;
+
+function stripFences(text) {
+  return String(text || '').trim().replace(/^```[a-zA-Z]*\s*\n?/, '').replace(/\n?```\s*$/, '').trim();
 }
 
-function stripFences(text) { return text.replace(/^```(?:latex)?\n?/i, '').replace(/\n?```$/i, '').trim(); }
+const hasImages = messages => messages.some(m => Array.isArray(m.content) && m.content.some(b => b.type === 'image'));
+
+// Replace images with a text marker (used when continuing a chat on a text-only key).
+function withoutImages(messages) {
+  return messages.map(m => !Array.isArray(m.content) ? m : {
+    ...m, content: m.content.map(b => b.type === 'image' ? { type: 'text', text: '[image omitted]' } : b)
+  });
+}
 
 async function callAI(keyObj, messages) {
-  const apiKey = typeof keyObj === 'string' ? keyObj : keyObj.value;
-  const provider = typeof keyObj === 'object' && keyObj.provider ? keyObj.provider : detectProvider(apiKey);
-  if (provider === 'openai') return callOpenAI(apiKey, messages);
-  if (provider === 'gemini') return callGemini(apiKey, messages);
-  return callAnthropic(apiKey, messages);
+  const provider = getProvider(keyObj.provider);
+  if (!provider || !provider.supported) throw new Error(`Provider "${keyObj.provider}" is not supported. Please re-add this key.`);
+  const model = keyObj.model || provider.model;
+
+  if (hasImages(messages) && visionError(keyObj)) {
+    // A fresh image conversion can't proceed; a follow-up chat can, since the
+    // LaTeX from the first turn is already in the history.
+    if (messages.length <= 1) throw new Error(visionError(keyObj));
+    messages = withoutImages(messages);
+  }
+
+  const ctx = { provider, model, apiKey: keyObj.value };
+  let text;
+  switch (provider.format) {
+    case 'anthropic': text = await callAnthropic(ctx, messages); break;
+    case 'openai':    text = await callOpenAICompatible(ctx, messages); break;
+    case 'gemini':    text = await callGemini(ctx, messages); break;
+    case 'replicate': text = await callReplicate(ctx, messages); break;
+    default: throw new Error(`No adapter for format "${provider.format}".`);
+  }
+  const out = stripFences(text);
+  if (!out) throw new Error(`${provider.name} returned an empty response. Try again, or try a different model.`);
+  return out;
 }
 
-async function callAnthropic(apiKey, messages) {
-  const res = await fetch('https://api.anthropic.com/v1/messages', {
+// fetch with timeout + uniform, human-readable errors.
+async function request(ctx, url, init) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
+  let res;
+  try {
+    res = await fetch(url, { ...init, signal: ctrl.signal });
+  } catch (err) {
+    if (err.name === 'AbortError') throw new Error(`${ctx.provider.name} did not respond within ${REQUEST_TIMEOUT_MS / 1000}s.`);
+    throw new Error(`Could not reach ${ctx.provider.name}. Check your internet connection. (${err.message})`);
+  } finally {
+    clearTimeout(timer);
+  }
+  const raw = await res.text();
+  let body = null;
+  try { body = raw ? JSON.parse(raw) : null; } catch (_) { /* non-JSON body */ }
+  if (!res.ok) throw new Error(describeHttpError(ctx, res.status, body, raw));
+  if (body === null) throw new Error(`${ctx.provider.name} returned an unreadable response.`);
+  return body;
+}
+
+function extractErrorMessage(body, raw) {
+  if (body) {
+    const e = body.error;
+    if (typeof e === 'string') return e;
+    if (e?.message) return e.message;
+    if (body.message) return body.message;
+    if (typeof body.detail === 'string') return body.detail;
+    if (Array.isArray(body.detail)) return body.detail.map(d => d.msg || JSON.stringify(d)).join('; ');
+    if (body.title) return body.title;
+    if (Array.isArray(body) && body[0]?.error?.message) return body[0].error.message;
+  }
+  return String(raw || '').slice(0, 200);
+}
+
+function describeHttpError(ctx, status, body, raw) {
+  const name = ctx.provider.name;
+  const detail = extractErrorMessage(body, raw);
+  const suffix = detail ? ` — ${detail}` : '';
+  if (status === 401 || status === 403) return `${name} rejected the API key (${status}). Make sure this is a valid ${name} key with access to "${ctx.model}"${suffix}`;
+  if (status === 402) return `${name}: insufficient credits or billing not set up (402)${suffix}`;
+  if (status === 404) return `${name} could not find model "${ctx.model}" (404). Re-add the key with a current model name${suffix}`;
+  if (status === 422 && ctx.provider.format === 'replicate') {
+    return `Replicate model "${ctx.model}" doesn't accept this extension's inputs (prompt, image, max_tokens). ` +
+      `Each Replicate model defines its own inputs; use a chat model that takes these, or leave the model blank for the default (${ctx.provider.model})${suffix}`;
+  }
+  if (status === 413) return `${name}: the image is too large (413). Try a smaller or cropped screenshot.`;
+  if (status === 429) return `${name}: rate limit or quota exceeded (429). Wait a moment, or check your plan${suffix}`;
+  if (status >= 500) return `${name} is having server problems (${status}). Please try again shortly${suffix}`;
+  return `${name} error ${status}${suffix}`;
+}
+
+// ── Anthropic ────────────────────────────────────────────────────────────────
+async function callAnthropic(ctx, messages) {
+  const data = await request(ctx, ctx.provider.endpoint, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
-    body: JSON.stringify({ model: 'claude-sonnet-4-20250514', max_tokens: 8192, messages })
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': ctx.apiKey,
+      'anthropic-version': '2023-06-01',
+      'anthropic-dangerous-direct-browser-access': 'true'
+    },
+    body: JSON.stringify({ model: ctx.model, max_tokens: ctx.provider.maxTokens, messages })
   });
-  if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e?.error?.message || `Anthropic error ${res.status}`); }
-  return stripFences((await res.json()).content.filter(b => b.type === 'text').map(b => b.text).join(''));
+  return (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
 }
 
-async function callOpenAI(apiKey, messages) {
-  const oaiMessages = messages.map(m => {
+// ── OpenAI and every OpenAI-compatible provider ──────────────────────────────
+function toOpenAIMessages(messages, imageUrlAsString) {
+  return messages.map(m => {
     if (typeof m.content === 'string') return { role: m.role, content: m.content };
-    if (!Array.isArray(m.content)) return { role: m.role, content: String(m.content) };
-    return { role: m.role, content: m.content.map(b => {
-      if (b.type === 'text') return { type: 'text', text: b.text };
-      if (b.type === 'image' && b.source?.type === 'base64') return { type: 'image_url', image_url: { url: `data:${b.source.media_type};base64,${b.source.data}` } };
-      return null;
-    }).filter(Boolean) };
+    if (!Array.isArray(m.content)) return { role: m.role, content: String(m.content ?? '') };
+    // Assistant turns must be plain strings for several providers.
+    if (m.role === 'assistant') return { role: m.role, content: m.content.filter(b => b.type === 'text').map(b => b.text).join('') };
+    return {
+      role: m.role,
+      content: m.content.map(b => {
+        if (b.type === 'text') return { type: 'text', text: b.text };
+        if (b.type === 'image' && b.source?.type === 'base64') {
+          const url = `data:${b.source.media_type};base64,${b.source.data}`;
+          return { type: 'image_url', image_url: imageUrlAsString ? url : { url } };
+        }
+        return null;
+      }).filter(Boolean)
+    };
   });
-  const res = await fetch('https://api.openai.com/v1/chat/completions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
-    body: JSON.stringify({ model: 'gpt-4o', max_tokens: 16384, messages: oaiMessages })
-  });
-  if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e?.error?.message || `OpenAI error ${res.status}`); }
-  return stripFences((await res.json()).choices?.[0]?.message?.content || '');
 }
 
-async function callGemini(apiKey, messages) {
+async function callOpenAICompatible(ctx, messages) {
+  const p = ctx.provider;
+  const body = { model: ctx.model, messages: toOpenAIMessages(messages, p.imageUrlAsString) };
+  // OpenAI's newer models only accept max_completion_tokens; others expect max_tokens.
+  if (p.id === 'openai') body.max_completion_tokens = p.maxTokens;
+  else body.max_tokens = p.maxTokens;
+
+  const data = await request(ctx, p.endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${ctx.apiKey}`, ...(p.extraHeaders || {}) },
+    body: JSON.stringify(body)
+  });
+  // Some gateways return 200 with an error object.
+  if (data.error) throw new Error(`${p.name}: ${extractErrorMessage(data)}`);
+  const content = data.choices?.[0]?.message?.content;
+  if (Array.isArray(content)) return content.map(c => (typeof c === 'string' ? c : c.text || '')).join('');
+  return content || '';
+}
+
+// ── Google Gemini ────────────────────────────────────────────────────────────
+async function callGemini(ctx, messages) {
   const contents = messages.map(m => {
     const role = m.role === 'assistant' ? 'model' : 'user';
     if (typeof m.content === 'string') return { role, parts: [{ text: m.content }] };
-    if (!Array.isArray(m.content)) return { role, parts: [{ text: String(m.content) }] };
+    if (!Array.isArray(m.content)) return { role, parts: [{ text: String(m.content ?? '') }] };
     return { role, parts: m.content.map(b => {
       if (b.type === 'text') return { text: b.text };
       if (b.type === 'image' && b.source?.type === 'base64') return { inline_data: { mime_type: b.source.media_type, data: b.source.data } };
       return null;
     }).filter(Boolean) };
   });
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`, {
+  const modelPath = encodeURIComponent(ctx.model.replace(/^models\//, ''));
+  const data = await request(ctx, ctx.provider.endpoint.replace('{model}', modelPath), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ contents, generationConfig: { maxOutputTokens: 8192 } })
+    // Key goes in a header rather than the URL so it never lands in logs/history.
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': ctx.apiKey },
+    body: JSON.stringify({ contents, generationConfig: { maxOutputTokens: ctx.provider.maxTokens } })
   });
-  if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e?.error?.message || `Gemini error ${res.status}`); }
-  return stripFences((await res.json()).candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '');
+  const cand = data.candidates?.[0];
+  if (!cand) {
+    const reason = data.promptFeedback?.blockReason;
+    throw new Error(reason ? `Gemini blocked the request (${reason}).` : 'Gemini returned no candidates.');
+  }
+  return (cand.content?.parts || []).map(p => p.text || '').join('');
+}
+
+// ── Replicate ────────────────────────────────────────────────────────────────
+// Replicate runs arbitrary models with per-model input schemas. We send
+// { prompt, image, max_tokens }, which the default model accepts; a model with a
+// different schema is rejected with 422, which describeHttpError explains.
+// The conversation is flattened into one prompt; the first image is sent as a data URI.
+async function callReplicate(ctx, messages) {
+  const textOf = c => typeof c === 'string' ? c : (Array.isArray(c) ? c.filter(b => b.type === 'text').map(b => b.text).join('\n') : String(c ?? ''));
+  let image = null;
+  for (const m of messages) {
+    if (!Array.isArray(m.content)) continue;
+    const img = m.content.find(b => b.type === 'image' && b.source?.type === 'base64');
+    if (img) { image = `data:${img.source.media_type};base64,${img.source.data}`; break; }
+  }
+  const prompt = messages.length === 1
+    ? textOf(messages[0].content)
+    : messages.slice(0, -1).map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${textOf(m.content)}`).join('\n\n')
+      + `\n\nUser: ${textOf(messages[messages.length - 1].content)}\n\nRespond to the last user message.`;
+
+  const input = { prompt, max_tokens: ctx.provider.maxTokens };
+  if (image) input.image = image;
+
+  // "owner/name" → official-model endpoint; "owner/name:version" → versioned endpoint.
+  const [modelName, version] = ctx.model.split(':');
+  const url = version ? 'https://api.replicate.com/v1/predictions' : ctx.provider.endpoint.replace('{model}', modelName);
+  const payload = version ? { version, input } : { input };
+  const headers = { 'Content-Type': 'application/json', 'Authorization': `Bearer ${ctx.apiKey}`, 'Prefer': 'wait=60' };
+
+  let pred = await request(ctx, url, { method: 'POST', headers, body: JSON.stringify(payload) });
+  const deadline = Date.now() + REQUEST_TIMEOUT_MS;
+  while (['starting', 'processing'].includes(pred.status)) {
+    if (Date.now() > deadline) throw new Error(`Replicate did not finish within ${REQUEST_TIMEOUT_MS / 1000}s.`);
+    if (!pred.urls?.get) throw new Error('Replicate returned an unfinished prediction without a status URL.');
+    await new Promise(r => setTimeout(r, 1500));
+    pred = await request(ctx, pred.urls.get, { headers: { 'Authorization': `Bearer ${ctx.apiKey}` } });
+  }
+  if (pred.status !== 'succeeded') throw new Error(`Replicate prediction ${pred.status || 'failed'}${pred.error ? ': ' + pred.error : ''}`);
+  const out = pred.output;
+  return Array.isArray(out) ? out.join('') : String(out ?? '');
 }
 
 // ── UI ────────────────────────────────────────────────────────────────────────
