@@ -12,9 +12,9 @@ const assert = require('assert');
 const EXT = path.join(__dirname, '..', 'latex-extension');
 
 // ── Minimal fake DOM ─────────────────────────────────────────────────────────
-function fakeEl(id) {
+function fakeEl(id, tagName = 'div') {
   const el = {
-    id, value: '', textContent: '', innerHTML: '', placeholder: '', disabled: false,
+    id, tagName: tagName.toUpperCase(), value: '', hidden: false, label: '', textContent: '', placeholder: '', disabled: false,
     style: {}, dataset: {}, children: [], parent: null, scrollTop: 0, scrollHeight: 0,
     classList: {
       _s: new Set(),
@@ -24,11 +24,18 @@ function fakeEl(id) {
       contains(c) { return this._s.has(c); }
     },
     appendChild(c) { c.parent = el; el.children.push(c); return c; },
+    set innerHTML(v) { el._html = v; if (v === '') el.children = []; },
+    get innerHTML() { return el._html || ''; },
     insertBefore(c) { return el.appendChild(c); },
     remove() { if (el.parent) el.parent.children = el.parent.children.filter(x => x !== el); },
     addEventListener() {},
     querySelector() { return fakeEl(); },
-    querySelectorAll() { return []; },
+    // Only tag selectors (e.g. 'option') are needed by the code under test.
+    querySelectorAll(sel) {
+      const out = [], tag = /^[a-z]+$/i.test(sel) ? sel.toUpperCase() : null;
+      const walk = n => n.children.forEach(c => { if (tag && c.tagName === tag) out.push(c); walk(c); });
+      walk(el); return out;
+    },
     focus() {}
   };
   return el;
@@ -37,7 +44,7 @@ const els = {};
 const document = {
   addEventListener() {},
   getElementById: id => (els[id] ||= fakeEl(id)),
-  createElement: () => fakeEl(),
+  createElement: tag => fakeEl(undefined, tag),
   createTextNode: t => ({ textContent: t }),
   querySelector: () => fakeEl(),
   querySelectorAll: () => []
@@ -178,18 +185,27 @@ test('Replicate 422 explains the input-schema mismatch (review item 5)', async (
 });
 
 // ── Vision guard ─────────────────────────────────────────────────────────────
-test('text-only provider: image conversion blocked, follow-up strips image, custom model allowed', async () => {
-  calls.length = 0;
-  await assert.rejects(call('deepseek', '', [IMG]), /can't read images/);
-  assert.strictEqual(calls.length, 0);
+// No supported provider suggests a text-only model, but the guard still matters
+// (e.g. if one is added later), so register one temporarily to exercise it.
+function withTextOnlyModel(providerId, fn) {
+  const models = g('getProvider')(providerId).models;
+  models.push({ id: 'text-only-test-model', label: 'T', vision: false });
+  return Promise.resolve(fn()).finally(() => models.pop());
+}
 
-  nextResp = okChat('ok');
-  await call('deepseek', '', [IMG, { role: 'assistant', content: 'x' }, { role: 'user', content: 'more' }]);
-  assert(calls[0].init.body.includes('[image omitted]'));
+test('known text-only model: image conversion blocked, follow-up strips image, unknown model allowed', () =>
+  withTextOnlyModel('deepseek', async () => {
+    calls.length = 0;
+    await assert.rejects(call('deepseek', 'text-only-test-model', [IMG]), /can't read images/);
+    assert.strictEqual(calls.length, 0);
 
-  calls.length = 0; await call('deepseek', 'some-vl', [IMG]);
-  assert.strictEqual(calls.length, 1);
-});
+    nextResp = okChat('ok');
+    await call('deepseek', 'text-only-test-model', [IMG, { role: 'assistant', content: 'x' }, { role: 'user', content: 'more' }]);
+    assert(calls[0].init.body.includes('[image omitted]'));
+
+    calls.length = 0; await call('deepseek', 'some-new-model', [IMG]);
+    assert.strictEqual(calls.length, 1);
+  }));
 
 // ── Error handling ───────────────────────────────────────────────────────────
 test('HTTP and network errors are readable', async () => {
@@ -198,14 +214,14 @@ test('HTTP and network errors are readable', async () => {
   nextResp = { status: 404, body: { detail: 'nope' } };
   await assert.rejects(call('mistral', '', [IMG]), /could not find model/);
   nextResp = { status: 502, body: '<html>bad gateway</html>' };
-  await assert.rejects(call('groq', '', [IMG]), /server problems.*bad gateway/);
+  await assert.rejects(call('together', '', [IMG]), /server problems.*bad gateway/);
   nextResp = { status: 200, body: { error: { message: 'upstream' } } };
   await assert.rejects(call('openrouter', '', [IMG]), /upstream/);
   nextResp = okChat('');
   await assert.rejects(call('openai', '', [IMG]), /empty response/);
   nextResp = new TypeError('Failed to fetch');
   await assert.rejects(call('openai', '', [IMG]), /Could not reach/);
-  await assert.rejects(call('stability', '', [IMG]), /not supported/);
+  await assert.rejects(call('stability', '', [IMG]), /cannot produce LaTeX/);
 });
 
 // ── Chat + history (review items 3 & 4) ──────────────────────────────────────
@@ -267,6 +283,224 @@ test('a failed follow-up is rolled back and its text restored (item 4)', async (
   assert.strictEqual(sent.filter(m => m.content === 'add a caption').length, 1);
   assert.strictEqual(st.history.length, 4);
   assert.strictEqual(store.saved_requests[0].latex, 'WITH CAPTION');
+});
+
+// ── Default models & vision per model ────────────────────────────────────────
+test('each provider defaults to its first (small/fast) suggested model', () => {
+  for (const p of g('PROVIDERS').filter(p => p.supported)) {
+    assert(p.models.length >= 1, p.id + ' has no models');
+    assert.strictEqual(p.model, p.models[0].id, p.id);
+  }
+  assert.strictEqual(g('getProvider')('anthropic').model, 'claude-haiku-5-5');
+  assert.strictEqual(g('getProvider')('gemini').model, 'gemini-flash-latest');
+  assert.strictEqual(g('getProvider')('mistral').model, 'mistral-small-latest');
+});
+
+test('vision is decided per model; unknown models are left to the API', () => {
+  const V = g('visionError');
+  assert.strictEqual(V({ provider: 'anthropic', model: '' }), null);
+  assert.strictEqual(V({ provider: 'anthropic', model: 'claude-opus-5-5' }), null);
+  assert.strictEqual(V({ provider: 'deepseek', model: '' }), null);
+  assert.strictEqual(V({ provider: 'cohere', model: '' }), null);
+  assert.strictEqual(V({ provider: 'mistral', model: 'some/new-model' }), null);
+  return withTextOnlyModel('mistral', () => {
+    assert.match(V({ provider: 'mistral', model: 'text-only-test-model' }), /can't read images/);
+  });
+});
+
+test('every supported provider suggests only image-capable models', () => {
+  for (const p of g('PROVIDERS').filter(p => p.supported)) {
+    for (const m of p.models) assert.strictEqual(m.vision, true, `${p.id}: ${m.id} is text only`);
+  }
+  for (const id of ['ai21', 'groq', 'stability']) {
+    const p = g('getProvider')(id);
+    assert.strictEqual(p.supported, false, id);
+    assert(p.note, id + ' needs a note explaining why');
+  }
+});
+
+test('DeepSeek uses deepseek-flash and sends images as image_url objects', async () => {
+  calls.length = 0; nextResp = okChat('\\x');
+  await call('deepseek', '', [IMG]);
+  const b = JSON.parse(calls[0].init.body);
+  assert.strictEqual(calls[0].url, 'https://api.deepseek.com/chat/completions');
+  assert.strictEqual(b.model, 'deepseek-flash');
+  assert.strictEqual(b.messages[0].content[0].type, 'image_url');
+  assert(b.messages[0].content[0].image_url.url.startsWith('data:image/png;base64,'));
+});
+
+test('Groq/AI21 keys: detected, refused on save with a reason, old saved keys kept and explained', async () => {
+  assert.strictEqual(g('detectProviderId')('gsk_abcdefghijklmnop'), 'groq');
+
+  freshForm(); store = { apiKeys: [], activeKeyId: null };
+  g('openKeyForm(null)');
+  els.newKeyValue.value = 'gsk_abcdefghijklmnopqrstu';
+  await g('saveKeyForm()');
+  assert.strictEqual(store.apiKeys.length, 0);
+  assert.match(els.status.textContent, /Groq is not supported.*vision/);
+
+  // A Groq key saved by an earlier version stays a Groq key (not re-guessed as another provider).
+  store = { apiKeys: [{ id: 'g1', name: 'Old Groq', value: 'gsk_abcdefghijklmnopqrstu', provider: 'groq', model: '' }], activeKeyId: 'g1' };
+  const r = await g('loadKeys()');
+  assert.strictEqual(r.keys[0].provider, 'groq');
+  calls.length = 0;
+  await assert.rejects(call('groq', '', [IMG]), /Groq is not supported.*Click ✎/);
+  await assert.rejects(call('ai21', '', [{ role: 'user', content: 'x' }]), /AI21 Labs is not supported/);
+  assert.strictEqual(calls.length, 0);
+});
+
+test('saved key with no model uses the provider default in requests', async () => {
+  calls.length = 0; nextResp = { status: 200, body: { content: [{ type: 'text', text: 'A' }] } };
+  await call('anthropic', '', [IMG]);
+  assert.strictEqual(JSON.parse(calls[0].init.body).model, 'claude-haiku-5-5');
+  calls.length = 0;
+  await call('anthropic', 'claude-opus-5-5', [IMG]);
+  assert.strictEqual(JSON.parse(calls[0].init.body).model, 'claude-opus-5-5');
+});
+
+// ── Live model list ──────────────────────────────────────────────────────────
+test('listModels: OpenAI-compatible list, filtered and sorted', async () => {
+  calls.length = 0;
+  nextResp = { status: 200, body: { data: [{ id: 'gpt-5.4' }, { id: 'text-embedding-3-small' }, { id: 'whisper-1' }, { id: 'gpt-5.4-mini' }, { id: 'gpt-5.4' }] } };
+  const ids = await g('listModels')(g('getProvider')('openai'), 'k');
+  assert.deepStrictEqual([...ids], ['gpt-5.4', 'gpt-5.4-mini']);
+  assert.strictEqual(calls[0].url, 'https://api.openai.com/v1/models');
+  assert.strictEqual(calls[0].init.headers.Authorization, 'Bearer k');
+});
+
+test('listModels: Anthropic, Gemini, Cohere and Together response shapes', async () => {
+  calls.length = 0; nextResp = { status: 200, body: { data: [{ id: 'claude-haiku-5-5' }, { id: 'claude-opus-5-5' }] } };
+  assert.deepStrictEqual([...await g('listModels')(g('getProvider')('anthropic'), 'k')], ['claude-haiku-5-5', 'claude-opus-5-5']);
+  assert.strictEqual(calls[0].init.headers['x-api-key'], 'k');
+
+  calls.length = 0; nextResp = { status: 200, body: { models: [
+    { name: 'models/gemini-flash-latest', supportedGenerationMethods: ['generateContent'] },
+    { name: 'models/text-embedding-004', supportedGenerationMethods: ['embedContent'] }] } };
+  assert.deepStrictEqual([...await g('listModels')(g('getProvider')('gemini'), 'k')], ['gemini-flash-latest']);
+  assert.strictEqual(calls[0].init.headers['x-goog-api-key'], 'k');
+  assert(!calls[0].url.includes('key='));
+
+  calls.length = 0; nextResp = { status: 200, body: { models: [{ name: 'command-a-vision-07-2025' }, { name: 'embed-v4.0' }] } };
+  assert.deepStrictEqual([...await g('listModels')(g('getProvider')('cohere'), 'k')], ['command-a-vision-07-2025']);
+  assert.strictEqual(calls[0].url, 'https://api.cohere.ai/v1/models?endpoint=chat');
+
+  nextResp = { status: 200, body: [{ id: 'meta-llama/A', type: 'chat' }, { id: 'BAAI/bge', type: 'embedding' }, { id: 'flux', type: 'image' }] };
+  assert.deepStrictEqual([...await g('listModels')(g('getProvider')('together'), 'k')], ['meta-llama/A']);
+});
+
+test('listModels: bad key, missing endpoint, empty list, no list API', async () => {
+  nextResp = { status: 401, body: { error: { message: 'Incorrect API key' } } };
+  await assert.rejects(g('listModels')(g('getProvider')('openai'), 'k'), /rejected the API key.*Incorrect API key/);
+  nextResp = { status: 404, body: {} };
+  await assert.rejects(g('listModels')(g('getProvider')('xai'), 'k'), /didn't return a model list/);
+  nextResp = { status: 200, body: { data: [{ id: 'text-embedding-3-large' }] } };
+  await assert.rejects(g('listModels')(g('getProvider')('openai'), 'k'), /no chat models/);
+  await assert.rejects(g('listModels')(g('getProvider')('replicate'), 'k'), /no model-list API/);
+});
+
+// ── Add / edit key form ──────────────────────────────────────────────────────
+function freshForm() {
+  for (const id of ['newKeyProvider', 'newKeyName', 'newKeyValue', 'newKeyModel', 'newKeyModelSelect', 'addKeyForm',
+    'toggleAddKey', 'keyFormTitle', 'saveNewKey', 'providerHint', 'modelHint', 'keyFormWarning', 'loadModels',
+    'keySelect', 'editKey', 'delKey', 'activeKeyPill', 'activeKeyName', 'status']) els[id] = fakeEl(id, /Select$|Provider$/.test(id) ? 'select' : 'div');
+}
+
+test('adding a key with the default model stores model as "" (follows future defaults)', async () => {
+  freshForm(); store = { apiKeys: [], activeKeyId: null };
+  g('openKeyForm(null)');
+  els.newKeyProvider.value = 'anthropic'; g('onFormProviderChanged()');
+  els.newKeyValue.value = 'sk-ant-api03-aaaaaaaaaaaaaaaa';
+  assert.strictEqual(els.newKeyModelSelect.value, '', 'default should be preselected');
+  await g('saveKeyForm()');
+  assert.strictEqual(store.apiKeys.length, 1);
+  assert.strictEqual(store.apiKeys[0].model, '');
+  assert.strictEqual(store.apiKeys[0].provider, 'anthropic');
+});
+
+test('adding a key with a bigger suggested model or a custom model', async () => {
+  freshForm(); store = { apiKeys: [], activeKeyId: null };
+  g('openKeyForm(null)');
+  els.newKeyProvider.value = 'anthropic'; g('onFormProviderChanged()');
+  els.newKeyValue.value = 'sk-ant-api03-bbbbbbbbbbbbbbbb';
+  els.newKeyModelSelect.value = 'claude-opus-5-5';
+  await g('saveKeyForm()');
+  assert.strictEqual(store.apiKeys[0].model, 'claude-opus-5-5');
+
+  freshForm(); g('openKeyForm(null)');
+  els.newKeyProvider.value = 'openai'; g('onFormProviderChanged()');
+  els.newKeyValue.value = 'sk-proj-cccccccccccccccc';
+  els.newKeyModelSelect.value = '__custom__'; g('onModelSelectChanged()');
+  assert.strictEqual(els.newKeyModel.hidden, false);
+  els.newKeyModel.value = 'gpt-7-preview';
+  await g('saveKeyForm()');
+  assert.strictEqual(store.apiKeys[1].model, 'gpt-7-preview');
+});
+
+test('editing a key: blank key field keeps the saved key; model and name change in place', async () => {
+  freshForm();
+  store = { apiKeys: [
+    { id: 'k1', name: 'Work', value: 'sk-ant-api03-oldoldoldoldold1', provider: 'anthropic', model: '' },
+    { id: 'k2', name: 'Other', value: 'sk-proj-zzzzzzzzzzzzzzzz', provider: 'openai', model: '' }], activeKeyId: 'k1' };
+  g('openKeyForm')(store.apiKeys[0]);
+  assert.match(els.keyFormTitle.textContent, /Edit "Work"/);
+  assert.match(els.newKeyValue.placeholder, /Leave blank to keep/);
+  assert.strictEqual(els.newKeyProvider.value, 'anthropic');
+  els.newKeyName.value = 'Work (Sonnet)';
+  els.newKeyModelSelect.value = 'claude-sonnet-5-5';
+  await g('saveKeyForm()');
+  assert.deepStrictEqual(store.apiKeys.map(k => k.id), ['k1', 'k2'], 'order/ids preserved, no new entry');
+  assert.strictEqual(store.apiKeys[0].value, 'sk-ant-api03-oldoldoldoldold1');
+  assert.strictEqual(store.apiKeys[0].model, 'claude-sonnet-5-5');
+  assert.strictEqual(store.apiKeys[0].name, 'Work (Sonnet)');
+  assert.strictEqual(store.activeKeyId, 'k1');
+});
+
+test('editing a key: replace the key value (e.g. after rotating it)', async () => {
+  freshForm();
+  store = { apiKeys: [{ id: 'k1', name: 'Work', value: 'sk-ant-api03-oldoldoldoldold1', provider: 'anthropic', model: 'claude-opus-5-5' }], activeKeyId: 'k1' };
+  g('openKeyForm')(store.apiKeys[0]);
+  assert.strictEqual(els.newKeyModelSelect.value, 'claude-opus-5-5', 'saved model preselected');
+  els.newKeyValue.value = '  sk-ant-api03-newnewnewnewnew2 ';
+  await g('saveKeyForm()');
+  assert.strictEqual(store.apiKeys.length, 1);
+  assert.strictEqual(store.apiKeys[0].value, 'sk-ant-api03-newnewnewnewnew2');
+  assert.strictEqual(store.apiKeys[0].model, 'claude-opus-5-5');
+});
+
+test('editing a key whose saved model is no longer suggested shows it as custom', () => {
+  freshForm();
+  g('openKeyForm')({ id: 'k1', name: 'Old', value: 'sk-proj-zzzzzzzzzzzzzzzz', provider: 'openai', model: 'gpt-4o' });
+  assert.strictEqual(els.newKeyModelSelect.value, '__custom__');
+  assert.strictEqual(els.newKeyModel.value, 'gpt-4o');
+  assert.strictEqual(els.newKeyModel.hidden, false);
+});
+
+test('editing cannot create a duplicate of another saved key', async () => {
+  freshForm();
+  store = { apiKeys: [
+    { id: 'k1', name: 'A', value: 'sk-ant-api03-aaaaaaaaaaaaaaaa', provider: 'anthropic', model: '' },
+    { id: 'k2', name: 'B', value: 'sk-ant-api03-bbbbbbbbbbbbbbbb', provider: 'anthropic', model: '' }], activeKeyId: 'k1' };
+  g('openKeyForm')(store.apiKeys[1]);
+  els.newKeyValue.value = 'sk-ant-api03-aaaaaaaaaaaaaaaa';
+  await g('saveKeyForm()');
+  assert.match(els.status.textContent, /already saved as "A"/);
+  assert.strictEqual(store.apiKeys[1].value, 'sk-ant-api03-bbbbbbbbbbbbbbbb');
+});
+
+test('loaded models appear in the dropdown and can be chosen', async () => {
+  freshForm(); store = { apiKeys: [], activeKeyId: null };
+  g('openKeyForm(null)');
+  els.newKeyProvider.value = 'openai'; g('onFormProviderChanged()');
+  els.newKeyValue.value = 'sk-proj-dddddddddddddddd';
+  nextResp = { status: 200, body: { data: [{ id: 'gpt-5.4-mini' }, { id: 'gpt-6-astra' }] } };
+  await g('loadLiveModels()');
+  assert.match(els.modelHint.textContent, /Key works\. 2 models/);
+  const values = els.newKeyModelSelect.querySelectorAll('option').map(o => o.value);
+  assert(values.includes('gpt-6-astra'));
+  assert.strictEqual(values.filter(v => v === 'gpt-5.4-mini').length, 0, 'default listed once, as ""');
+  els.newKeyModelSelect.value = 'gpt-6-astra';
+  await g('saveKeyForm()');
+  assert.strictEqual(store.apiKeys[0].model, 'gpt-6-astra');
 });
 
 // ── Manifest ─────────────────────────────────────────────────────────────────
