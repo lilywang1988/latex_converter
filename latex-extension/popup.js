@@ -181,9 +181,15 @@ async function renderHistory() {
 // ── Key Manager ───────────────────────────────────────────────────────────────
 // Saved key shape: { id, name, value, provider, model }
 //   provider — id from providers.js (stored explicitly; never re-guessed)
-//   model    — optional override; '' means use the provider's default
+//   model    — chosen model id; '' means "provider default" (follows future default updates)
 
 const LEGACY_DEFAULT_PROVIDER = 'anthropic';
+const CUSTOM_MODEL = '__custom__';
+
+// Form state: which saved key is being edited (null = adding a new key), and
+// the live model list fetched from the provider for the current form.
+let editingKeyId = null;
+let liveModels = { providerId: null, ids: [] };
 
 async function loadKeys() {
   const { apiKeys = [], activeKeyId = null } = await chrome.storage.local.get(['apiKeys', 'activeKeyId']);
@@ -195,7 +201,7 @@ async function loadKeys() {
     if (!ok) changed = true;
     return ok;
   }).map(k => {
-    if (k.provider && getProvider(k.provider)?.supported) return k;
+    if (k.provider && getProvider(k.provider)) return k;
     changed = true;
     return { ...k, name: k.name || 'Key', provider: detectProviderId(k.value) || LEGACY_DEFAULT_PROVIDER, model: k.model || '' };
   });
@@ -211,24 +217,34 @@ async function initKeyManager() {
   renderProviderSelect();
 
   $('toggleAddKey').addEventListener('click', () => {
-    const form = $('addKeyForm'), isOpen = form.classList.contains('open');
-    if (isOpen) { closeAddKeyForm(); return; }
-    form.classList.add('open');
-    $('toggleAddKey').textContent = '✕ Cancel';
-    $('newKeyProvider').focus();
+    if ($('addKeyForm').classList.contains('open')) closeAddKeyForm();
+    else openKeyForm(null);
+  });
+  $('editKey').addEventListener('click', async () => {
+    const id = $('keySelect').value; if (!id) return;
+    const { apiKeys = [] } = await chrome.storage.local.get('apiKeys');
+    const key = apiKeys.find(k => k.id === id);
+    if (key) openKeyForm(key);
   });
   $('cancelAddKey').addEventListener('click', closeAddKeyForm);
-  $('saveNewKey').addEventListener('click', saveNewKey);
-  $('newKeyValue').addEventListener('keydown', e => { if (e.key === 'Enter') saveNewKey(); });
-  $('newKeyModel').addEventListener('keydown', e => { if (e.key === 'Enter') saveNewKey(); });
-  $('newKeyProvider').addEventListener('change', () => { updateProviderHint(); checkKeyMatchesProvider(); });
-  $('newKeyValue').addEventListener('input', checkKeyMatchesProvider);
+  $('saveNewKey').addEventListener('click', saveKeyForm);
+  $('newKeyValue').addEventListener('keydown', e => { if (e.key === 'Enter') saveKeyForm(); });
+  $('newKeyModel').addEventListener('keydown', e => { if (e.key === 'Enter') saveKeyForm(); });
+  $('newKeyProvider').addEventListener('change', onFormProviderChanged);
+  $('newKeyValue').addEventListener('input', () => {
+    checkKeyMatchesProvider();
+    // With auto-detect, the key decides the provider, which decides the model list.
+    if ($('newKeyProvider').value === 'auto') onFormProviderChanged();
+  });
+  $('newKeyModelSelect').addEventListener('change', onModelSelectChanged);
+  $('loadModels').addEventListener('click', loadLiveModels);
 
   $('keySelect').addEventListener('change', async () => {
     const id = $('keySelect').value; if (!id) return;
     const { apiKeys = [] } = await chrome.storage.local.get('apiKeys');
     await chrome.storage.local.set({ activeKeyId: id });
     updateActivePill(apiKeys, id);
+    if ($('addKeyForm').classList.contains('open')) closeAddKeyForm();
     showStatus('Switched to ' + (apiKeys.find(k => k.id === id)?.name || id), 'success');
     setTimeout(hideStatus, 1800);
   });
@@ -238,18 +254,41 @@ async function initKeyManager() {
     const { apiKeys = [] } = await chrome.storage.local.get(['apiKeys']);
     const updated = apiKeys.filter(k => k.id !== id);
     await chrome.storage.local.set({ apiKeys: updated, activeKeyId: updated[0]?.id || null });
+    if (editingKeyId === id) closeAddKeyForm();
     renderKeySelect(updated, updated[0]?.id || null);
     updateActivePill(updated, updated[0]?.id || null);
     showStatus('Key removed.', 'success'); setTimeout(hideStatus, 1800);
   });
 }
 
+// Open the form to add a key (key = null) or edit an existing one.
+function openKeyForm(key) {
+  editingKeyId = key ? key.id : null;
+  liveModels = { providerId: null, ids: [] };
+  $('keyFormTitle').textContent = key ? `Edit "${key.name}"` : 'Add API key';
+  $('saveNewKey').textContent = key ? 'Save changes' : 'Save';
+  $('newKeyProvider').value = key ? key.provider : 'auto';
+  $('newKeyName').value = key ? key.name : '';
+  $('newKeyValue').value = '';
+  $('newKeyValue').placeholder = key ? `Leave blank to keep ${maskKey(key.value)}` : 'Paste API key';
+  setFormWarning(''); setModelHint('');
+  updateProviderHint();
+  renderModelSelect(key ? key.model : '');
+  $('addKeyForm').classList.add('open');
+  $('toggleAddKey').textContent = '✕ Cancel';
+  (key ? $('newKeyValue') : $('newKeyProvider')).focus();
+}
+
 function closeAddKeyForm() {
+  editingKeyId = null;
+  liveModels = { providerId: null, ids: [] };
   $('addKeyForm').classList.remove('open');
   $('toggleAddKey').textContent = '+ Add Key';
+  $('keyFormTitle').textContent = 'Add API key';
+  $('saveNewKey').textContent = 'Save';
   $('newKeyName').value = ''; $('newKeyValue').value = ''; $('newKeyModel').value = '';
   $('newKeyProvider').value = 'auto';
-  updateProviderHint(); setFormWarning('');
+  updateProviderHint(); renderModelSelect(''); setFormWarning(''); setModelHint('');
 }
 
 function renderProviderSelect() {
@@ -272,31 +311,153 @@ function renderProviderSelect() {
   }
   sel.value = 'auto';
   updateProviderHint();
+  renderModelSelect('');
+}
+
+// The key the form would use: what's typed, or (when editing and left blank) the saved one.
+async function formKeyValue() {
+  const typed = sanitizeKey($('newKeyValue').value);
+  if (typed.value || !editingKeyId) return typed;
+  const { apiKeys = [] } = await chrome.storage.local.get('apiKeys');
+  const saved = apiKeys.find(k => k.id === editingKeyId);
+  return saved ? { value: saved.value, error: null } : typed;
+}
+
+// Provider the form currently points at: the explicit choice, or the one detected from the key.
+function formProviderId() {
+  const chosen = $('newKeyProvider').value;
+  if (chosen !== 'auto') return chosen;
+  return detectProviderId(sanitizeKey($('newKeyValue').value).value);
+}
+
+function onFormProviderChanged() {
+  const pid = formProviderId();
+  if (liveModels.providerId !== pid) liveModels = { providerId: null, ids: [] };
+  updateProviderHint();
+  checkKeyMatchesProvider();
+  renderModelSelect(currentFormModel());
 }
 
 function updateProviderHint() {
-  const id = $('newKeyProvider').value;
   const hint = $('providerHint');
   hint.textContent = '';
-  const p = getProvider(id);
+  const p = getProvider($('newKeyProvider').value);
+  if (!editingKeyId) $('newKeyValue').placeholder = p?.keyHint || 'Paste API key';
   if (!p) {
-    hint.textContent = 'Recognises OpenAI, Anthropic, Gemini, xAI, OpenRouter, Groq, Fireworks, Hugging Face and Replicate keys. Mistral, Cohere, DeepSeek, AI21 and Together keys have no prefix — choose them from the list.';
-    $('newKeyValue').placeholder = 'Paste API key';
-    $('newKeyModel').placeholder = 'default';
+    hint.textContent = 'Recognises OpenAI, Anthropic, Gemini, xAI, OpenRouter, Fireworks, Hugging Face and Replicate keys. Mistral, Cohere, DeepSeek and Together keys have no prefix — choose them from the list. Only providers with image-capable models are listed.';
+    return;
+  }
+  if (!p.supported) {
+    hint.textContent = (p.note || `${p.name} is not supported.`) + ' Choose another provider for this key.';
     return;
   }
   const cap = document.createElement('span');
   cap.className = 'cap ' + (p.vision ? 'yes' : 'no');
   cap.textContent = p.vision ? 'IMAGES + TEXT' : 'TEXT ONLY';
   hint.appendChild(cap);
-  if (!p.vision) hint.appendChild(document.createTextNode('Image conversion needs a vision model; formula text works. '));
-  hint.appendChild(document.createTextNode('Default model: ' + p.model + '. '));
+  if (!p.vision) hint.appendChild(document.createTextNode('Suggested models can\'t read images; formula text works. '));
   const a = document.createElement('a');
   a.href = p.keyUrl; a.target = '_blank'; a.rel = 'noopener noreferrer';
   a.textContent = 'Get a key ↗';
   hint.appendChild(a);
-  $('newKeyValue').placeholder = p.keyHint || 'Paste API key';
-  $('newKeyModel').placeholder = p.model;
+}
+
+// Model currently chosen in the form ('' = provider default).
+function currentFormModel() {
+  const sel = $('newKeyModelSelect');
+  if (sel.value === CUSTOM_MODEL) return $('newKeyModel').value.trim();
+  return sel.value || '';
+}
+
+// Fill the model dropdown: suggested models (default first), any models loaded
+// from the provider, and a "Custom model ID…" escape hatch. `selected` is kept
+// if possible; an unknown id switches to the custom field.
+function renderModelSelect(selected) {
+  const sel = $('newKeyModelSelect');
+  sel.innerHTML = '';
+  const p = getProvider(formProviderId());
+  const custom = $('newKeyModel');
+  $('loadModels').disabled = !p || !p.supported || !p.modelsUrl;
+  $('loadModels').title = p && !p.modelsUrl ? `${p.name} has no model-list API. Pick a suggestion or enter a custom ID.` : 'Fetch the models this key can use (also checks the key works)';
+
+  if (!p || !p.supported) {
+    const opt = document.createElement('option');
+    opt.value = ''; opt.textContent = p ? `${p.name} is not supported` : 'Choose a provider (or paste a key) first';
+    sel.appendChild(opt); sel.disabled = true; custom.hidden = true;
+    return;
+  }
+  sel.disabled = false;
+
+  const sugg = document.createElement('optgroup');
+  sugg.label = 'Suggested';
+  p.models.forEach((m, i) => {
+    const opt = document.createElement('option');
+    // The default is stored as '' so saved keys follow future default updates.
+    opt.value = i === 0 ? '' : m.id;
+    opt.textContent = m.label + (i === 0 ? '  (default)' : '') + (m.vision ? '' : '  · text only');
+    sugg.appendChild(opt);
+  });
+  sel.appendChild(sugg);
+
+  const suggestedIds = new Set(p.models.map(m => m.id));
+  const live = liveModels.providerId === p.id ? liveModels.ids.filter(id => !suggestedIds.has(id)) : [];
+  if (live.length) {
+    const grp = document.createElement('optgroup');
+    grp.label = `From your ${p.name.replace(/\s*\(.*\)$/, '')} account (${live.length})`;
+    live.forEach(id => {
+      const opt = document.createElement('option');
+      opt.value = id; opt.textContent = id;
+      grp.appendChild(opt);
+    });
+    sel.appendChild(grp);
+  }
+
+  const other = document.createElement('option');
+  other.value = CUSTOM_MODEL; other.textContent = 'Custom model ID…';
+  sel.appendChild(other);
+
+  const want = selected === p.model ? '' : (selected || '');
+  const known = Array.from(sel.querySelectorAll('option')).some(o => o.value === want);
+  if (known) { sel.value = want; custom.hidden = true; }
+  else { sel.value = CUSTOM_MODEL; custom.value = want; custom.hidden = false; }
+}
+
+function onModelSelectChanged() {
+  const custom = $('newKeyModel');
+  const isCustom = $('newKeyModelSelect').value === CUSTOM_MODEL;
+  custom.hidden = !isCustom;
+  if (isCustom) custom.focus();
+  const p = getProvider(formProviderId());
+  const v = p ? modelSupportsVision(p, currentFormModel()) : null;
+  setModelHint(v === false ? 'This model is text only: it can convert typed formulas but not images.' : '');
+}
+
+async function loadLiveModels() {
+  const p = getProvider(formProviderId());
+  if (!p) { setModelHint('Choose a provider first.', 'err'); return; }
+  const { value, error } = await formKeyValue();
+  if (error) { setModelHint(error, 'err'); return; }
+  const btn = $('loadModels');
+  const keep = currentFormModel();
+  btn.disabled = true; btn.textContent = 'Loading…';
+  setModelHint('');
+  try {
+    const ids = await listModels(p, value);
+    liveModels = { providerId: p.id, ids };
+    renderModelSelect(keep);
+    setModelHint(`✓ Key works. ${ids.length} model${ids.length === 1 ? '' : 's'} available.`, 'ok');
+  } catch (err) {
+    setModelHint(err.message + ' You can still pick a suggestion or enter a custom ID.', 'err');
+  } finally {
+    btn.textContent = '↻ Load models';
+    btn.disabled = !p.modelsUrl;
+  }
+}
+
+function setModelHint(msg, kind) {
+  const el = $('modelHint');
+  el.textContent = msg;
+  el.className = 'provider-hint' + (kind ? ' ' + kind : '');
 }
 
 function setFormWarning(msg) {
@@ -323,8 +484,8 @@ function checkKeyMatchesProvider() {
   }
 }
 
-async function saveNewKey() {
-  const { value, error } = sanitizeKey($('newKeyValue').value);
+async function saveKeyForm() {
+  const { value, error } = await formKeyValue();
   if (error) { showStatus(error, 'error'); return; }
 
   let providerId = $('newKeyProvider').value;
@@ -336,20 +497,31 @@ async function saveNewKey() {
   if (!provider) { showStatus('Unknown provider.', 'error'); return; }
   if (!provider.supported) { showStatus(provider.note || provider.name + ' is not supported.', 'error'); return; }
 
-  const model = $('newKeyModel').value.trim();
+  let model = currentFormModel();
+  if ($('newKeyModelSelect').value === CUSTOM_MODEL && !model) { showStatus('Enter a model ID, or pick one from the list.', 'error'); return; }
   if (/\s/.test(model)) { showStatus('Model names cannot contain spaces.', 'error'); return; }
+  if (model === provider.model) model = '';
 
-  const { apiKeys = [] } = await chrome.storage.local.get('apiKeys');
-  const dup = apiKeys.find(k => k.value === value && k.provider === providerId && (k.model || '') === model);
-  if (dup) { showStatus(`This key is already saved as "${dup.name}".`, 'error'); return; }
+  const { apiKeys = [], activeKeyId = null } = await chrome.storage.local.get(['apiKeys', 'activeKeyId']);
+  const dup = apiKeys.find(k => k.id !== editingKeyId && k.value === value && k.provider === providerId && (k.model || '') === model);
+  if (dup) { showStatus(`This key and model are already saved as "${dup.name}".`, 'error'); return; }
 
   const name = $('newKeyName').value.trim() || provider.name.replace(/\s*\(.*\)$/, '');
-  const id = 'key_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
-  const updated = [...apiKeys, { id, name, value, provider: providerId, model }];
-  await chrome.storage.local.set({ apiKeys: updated, activeKeyId: id });
-  renderKeySelect(updated, id); updateActivePill(updated, id);
+  let updated, activeId, verb;
+  if (editingKeyId && apiKeys.some(k => k.id === editingKeyId)) {
+    updated = apiKeys.map(k => k.id === editingKeyId ? { ...k, name, value, provider: providerId, model } : k);
+    activeId = activeKeyId || editingKeyId;
+    verb = 'updated';
+  } else {
+    const id = 'key_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+    updated = [...apiKeys, { id, name, value, provider: providerId, model }];
+    activeId = id;
+    verb = 'saved and active';
+  }
+  await chrome.storage.local.set({ apiKeys: updated, activeKeyId: activeId });
+  renderKeySelect(updated, activeId); updateActivePill(updated, activeId);
   closeAddKeyForm();
-  showStatus(`"${name}" (${provider.name}) saved and active.`, 'success'); setTimeout(hideStatus, 2200);
+  showStatus(`"${name}" (${provider.name} · ${model || provider.model}) ${verb}.`, 'success'); setTimeout(hideStatus, 2400);
 }
 
 function providerLabel(k) {
@@ -363,6 +535,8 @@ function maskKey(v) {
 
 function renderKeySelect(keys, activeId) {
   const sel = $('keySelect'); sel.innerHTML = '';
+  $('editKey').disabled = !keys.length;
+  $('delKey').disabled = !keys.length;
   if (!keys.length) {
     const opt = document.createElement('option');
     opt.value = ''; opt.textContent = '— no keys saved —';
@@ -371,7 +545,10 @@ function renderKeySelect(keys, activeId) {
   keys.forEach(k => {
     const opt = document.createElement('option');
     opt.value = k.id;
-    opt.textContent = `${k.name} [${providerLabel(k)}${k.model ? ' · ' + k.model : ''}] (${maskKey(k.value)})`;
+    const p = getProvider(k.provider);
+    opt.textContent = p?.supported
+      ? `${k.name} [${providerLabel(k)} · ${k.model || p.model}] (${maskKey(k.value)})`
+      : `⚠ ${k.name} [${providerLabel(k)} — not supported] (${maskKey(k.value)})`;
     if (k.id === activeId) opt.selected = true;
     sel.appendChild(opt);
   });
@@ -381,7 +558,7 @@ function updateActivePill(keys, activeId) {
   const key = keys.find(k => k.id === activeId);
   if (key) {
     const p = getProvider(key.provider);
-    $('activeKeyName').textContent = key.name + ' · ' + providerLabel(key) + ' · ' + (key.model || p?.model || '');
+    $('activeKeyName').textContent = key.name + ' · ' + providerLabel(key) + ' · ' + (p?.supported ? (key.model || p.model) : 'not supported, click ✎ to change');
     $('activeKeyPill').style.display = 'flex';
   } else {
     $('activeKeyPill').style.display = 'none';
@@ -399,11 +576,14 @@ async function getActiveApiKey() {
   };
 }
 
-// Returns an error string if the active key can't read images, else null.
+// Returns an error string if the active key's model is known not to read images, else null.
+// Models we don't know about (custom or live-listed) are allowed; the API decides.
 function visionError(keyObj) {
   const p = getProvider(keyObj.provider);
-  if (!p || p.vision || keyObj.model) return null; // custom model: let the API decide
-  return `${p.name}'s default model (${p.model}) can't read images. Add a key for a vision-capable provider, or set a vision model for this key.`;
+  if (!p) return null;
+  const model = keyObj.model || p.model;
+  if (modelSupportsVision(p, model) !== false) return null;
+  return `${model} (${p.name}) can't read images. Click ✎ to pick a vision model for this key, or switch to another key.`;
 }
 
 // ── Dropzone ──────────────────────────────────────────────────────────────────
@@ -632,7 +812,8 @@ function withoutImages(messages) {
 
 async function callAI(keyObj, messages) {
   const provider = getProvider(keyObj.provider);
-  if (!provider || !provider.supported) throw new Error(`Provider "${keyObj.provider}" is not supported. Please re-add this key.`);
+  if (!provider) throw new Error(`Provider "${keyObj.provider}" is not recognised. Click ✎ to choose a provider for this key, or delete it.`);
+  if (!provider.supported) throw new Error(`${provider.note || provider.name + ' is not supported.'} Click ✎ to move this key to another provider, or delete it.`);
   const model = keyObj.model || provider.model;
 
   if (hasImages(messages) && visionError(keyObj)) {
@@ -697,7 +878,7 @@ function describeHttpError(ctx, status, body, raw) {
   const suffix = detail ? ` — ${detail}` : '';
   if (status === 401 || status === 403) return `${name} rejected the API key (${status}). Make sure this is a valid ${name} key with access to "${ctx.model}"${suffix}`;
   if (status === 402) return `${name}: insufficient credits or billing not set up (402)${suffix}`;
-  if (status === 404) return `${name} could not find model "${ctx.model}" (404). Re-add the key with a current model name${suffix}`;
+  if (status === 404) return `${name} could not find model "${ctx.model}" (404). Click ✎ next to the key to choose a current model${suffix}`;
   if (status === 422 && ctx.provider.format === 'replicate') {
     return `Replicate model "${ctx.model}" doesn't accept this extension's inputs (prompt, image, max_tokens). ` +
       `Each Replicate model defines its own inputs; use a chat model that takes these, or leave the model blank for the default (${ctx.provider.model})${suffix}`;
@@ -706,6 +887,50 @@ function describeHttpError(ctx, status, body, raw) {
   if (status === 429) return `${name}: rate limit or quota exceeded (429). Wait a moment, or check your plan${suffix}`;
   if (status >= 500) return `${name} is having server problems (${status}). Please try again shortly${suffix}`;
   return `${name} error ${status}${suffix}`;
+}
+
+// ── Live model list ──────────────────────────────────────────────────────────
+// Fetches the models a key can use. Doubles as a key check: a bad key fails here
+// with the same readable 401 message as a conversion would.
+
+// Non-chat models that show up in provider model lists.
+const NON_CHAT_MODEL = /embed|tts|whisper|dall-e|moderation|transcri|realtime|audio|rerank|sora|gpt-image|imagen|veo-|davinci|babbage/i;
+
+async function listModels(provider, apiKey) {
+  if (!provider.modelsUrl) throw new Error(`${provider.name} has no model-list API.`);
+  const ctx = { provider, model: '(model list)', apiKey };
+  let headers;
+  if (provider.format === 'anthropic') {
+    headers = { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' };
+  } else if (provider.format === 'gemini') {
+    headers = { 'x-goog-api-key': apiKey };
+  } else {
+    headers = { 'Authorization': `Bearer ${apiKey}`, ...(provider.extraHeaders || {}) };
+  }
+
+  let data;
+  try {
+    data = await request(ctx, provider.modelsUrl, { headers });
+  } catch (err) {
+    if (/\(404\)/.test(err.message)) throw new Error(`${provider.name} didn't return a model list.`);
+    throw err;
+  }
+
+  let items;
+  if (provider.format === 'gemini') {
+    items = (data.models || [])
+      .filter(m => !m.supportedGenerationMethods || m.supportedGenerationMethods.includes('generateContent'))
+      .map(m => String(m.name || '').replace(/^models\//, ''));
+  } else {
+    const arr = Array.isArray(data) ? data : (data.data || data.models || []);
+    items = arr
+      // Together tags each model with a type; keep only text-generation ones.
+      .filter(m => typeof m !== 'object' || !m.type || ['chat', 'language', 'code', 'model'].includes(m.type))
+      .map(m => typeof m === 'string' ? m : (m.id || m.name));
+  }
+  const ids = [...new Set(items.filter(id => id && !NON_CHAT_MODEL.test(id)))].sort((a, b) => a.localeCompare(b));
+  if (!ids.length) throw new Error(`${provider.name} returned no chat models for this key.`);
+  return ids;
 }
 
 // ── Anthropic ────────────────────────────────────────────────────────────────

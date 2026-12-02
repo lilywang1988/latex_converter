@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "LaTeX Converter — Table & Formula",
   "version": "1.2.0",
-  "description": "Convert table and formula images to LaTeX with AI: Claude, GPT, Gemini, Mistral, Grok, OpenRouter, Groq and more.",
+  "description": "Convert table and formula images to LaTeX with AI: Claude, GPT, Gemini, Mistral, Grok, DeepSeek, OpenRouter and more.",
   "permissions": [
     "storage",
     "clipboardWrite"
@@ -15,16 +15,14 @@
     "https://api.x.ai/*",
     "https://api.cohere.ai/*",
     "https://api.deepseek.com/*",
-    "https://api.ai21.com/*",
     "https://openrouter.ai/*",
-    "https://api.groq.com/*",
     "https://api.together.xyz/*",
     "https://api.fireworks.ai/*",
     "https://router.huggingface.co/*",
     "https://api.replicate.com/*"
   ],
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'self'; connect-src https://api.anthropic.com https://api.openai.com https://generativelanguage.googleapis.com https://api.mistral.ai https://api.x.ai https://api.cohere.ai https://api.deepseek.com https://api.ai21.com https://openrouter.ai https://api.groq.com https://api.together.xyz https://api.fireworks.ai https://router.huggingface.co https://api.replicate.com"
+    "extension_pages": "script-src 'self'; object-src 'self'; connect-src https://api.anthropic.com https://api.openai.com https://generativelanguage.googleapis.com https://api.mistral.ai https://api.x.ai https://api.cohere.ai https://api.deepseek.com https://openrouter.ai https://api.together.xyz https://api.fireworks.ai https://router.huggingface.co https://api.replicate.com"
   },
   "action": {
     "default_popup": "popup.html",

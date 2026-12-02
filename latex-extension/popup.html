@@ -69,6 +69,24 @@
       display: flex; align-items: center; justify-content: center; flex-shrink: 0;
     }
     .btn-del-key:hover { background: rgba(248,113,113,0.18); }
+    .btn-edit-key {
+      background: rgba(124,106,247,0.1); border: 1px solid rgba(124,106,247,0.25);
+      border-radius: 6px; color: var(--accent); font-size: 13px;
+      width: 28px; height: 28px; cursor: pointer; transition: background 0.2s;
+      display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+    }
+    .btn-edit-key:hover { background: rgba(124,106,247,0.2); }
+    .btn-edit-key:disabled, .btn-del-key:disabled { opacity: 0.35; cursor: not-allowed; }
+    .add-key-form-title { font-size: 11px; font-weight: 700; color: var(--text); }
+    .btn-load-models {
+      background: transparent; border: 1px solid var(--border2); border-radius: 7px;
+      color: var(--muted2); font-size: 11px; font-weight: 600; padding: 0 9px; cursor: pointer;
+      white-space: nowrap; transition: border-color 0.2s, color 0.2s;
+    }
+    .btn-load-models:hover:not(:disabled) { border-color: var(--accent); color: var(--text); }
+    .btn-load-models:disabled { opacity: 0.4; cursor: not-allowed; }
+    .provider-hint.ok { color: var(--green); }
+    .provider-hint.err { color: var(--error); }
     .active-key-pill { display: flex; align-items: center; gap: 5px; font-size: 10px; color: var(--muted); }
     .active-key-pill .dot { width: 5px; height: 5px; border-radius: 50%; background: var(--green); flex-shrink: 0; }
     .active-key-pill .key-name { color: var(--green); font-weight: 700; }
@@ -248,12 +266,14 @@
       </div>
       <div class="key-selector-row">
         <select id="keySelect"><option value="">— no keys saved —</option></select>
+        <button class="btn-edit-key" id="editKey" title="Edit selected key (change key, model or name)">✎</button>
         <button class="btn-del-key" id="delKey" title="Remove selected key">✕</button>
       </div>
       <div class="active-key-pill" id="activeKeyPill" style="display:none">
         <span class="dot"></span>Using <span class="key-name" id="activeKeyName"></span>
       </div>
       <div class="add-key-form" id="addKeyForm">
+        <div class="add-key-form-title" id="keyFormTitle">Add API key</div>
         <div class="add-key-form-label">PROVIDER</div>
         <select id="newKeyProvider" class="form-select"></select>
         <div class="provider-hint" id="providerHint"></div>
@@ -262,8 +282,13 @@
           <input type="text" id="newKeyName" placeholder="e.g. Personal" maxlength="24" />
           <input type="password" id="newKeyValue" placeholder="Paste API key" autocomplete="off" spellcheck="false" style="flex:1" />
         </div>
-        <div class="add-key-form-label">MODEL <span class="optional">(optional — leave blank for default)</span></div>
-        <input type="text" id="newKeyModel" placeholder="default" autocomplete="off" spellcheck="false" />
+        <div class="add-key-form-label">MODEL</div>
+        <div class="add-key-form-row">
+          <select id="newKeyModelSelect" class="form-select" style="flex:1"></select>
+          <button class="btn-load-models" id="loadModels" title="Fetch the models this key can use (also checks the key works)">↻ Load models</button>
+        </div>
+        <input type="text" id="newKeyModel" placeholder="Exact model ID, e.g. provider/model-name" autocomplete="off" spellcheck="false" hidden />
+        <div class="provider-hint" id="modelHint"></div>
         <div class="form-warning" id="keyFormWarning"></div>
         <div class="add-key-form-row">
           <button class="btn-save" id="saveNewKey">Save</button>
