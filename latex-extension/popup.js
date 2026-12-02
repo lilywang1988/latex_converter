@@ -1,30 +1,45 @@
-// popup.js — LaTeX Converter
+// popup.js — LaTeX+ Converter
 
 const $ = id => document.getElementById(id);
 
 const state = {
   // historyId: id of the saved "Recent Requests" entry this conversation belongs to,
   // so follow-up refinements update that entry rather than whichever is newest.
-  table:   { base64: null, mediaType: 'image/png', history: [], historyId: null },
-  formula: { base64: null, mediaType: 'image/png', history: [], historyId: null }
+  // format: 'latex' | 'markdown' — the format of this tab's current result.
+  table:   { base64: null, mediaType: 'image/png', history: [], historyId: null, format: 'latex' },
+  formula: { base64: null, mediaType: 'image/png', history: [], historyId: null, format: 'latex' },
+  convert: { history: [], historyId: null, format: 'markdown' }
 };
+// Output format chosen with the LaTeX | Markdown | HTML switch (Table and Formula tabs).
+let outputFormat = 'latex';
+// Output view: 'code' (the text) or 'preview' (rendered). Remembered per browser.
+let outputView = 'code';
+// Format of what is currently shown in the output box (for the preview).
+let shownFormat = 'latex';
+// Convert tab: source format ('auto' = detect from the text), target format,
+// and whether the user picked the target (vs. following the source).
+let convertSource = 'auto';
+let convertTarget = 'markdown';
+let convertTargetPinned = false;
 let activeTab = 'table';
 
 const MAX_HISTORY = 3;
-const SK = { mathInput: 'saved_mathInput', history: 'saved_requests' };
+const SK = { mathInput: 'saved_mathInput', history: 'saved_requests', outputFormat: 'saved_outputFormat', convertInput: 'saved_convertInput' };
 
 // ── Style + fidelity rules baked into every prompt ───────────────────────────
 // String.raw keeps every backslash literal, so "\leq" reaches the model as \leq.
 // (In a plain template string "\leq" becomes "leq" and "\frac" becomes a form feed + "rac".)
-const TABLE_STYLE = String.raw`Fidelity rules (highest priority):
+
+// Each prompt = fidelity rules (image conversions only) + rules for the target format.
+const TABLE_FIDELITY = String.raw`Fidelity rules (highest priority):
 - Reproduce EVERY cell value, row, and column exactly as seen in the image — do not skip, merge, or rename any content
 - Match the exact number of columns and rows from the image
-- Preserve all column alignment (left, center, right) as observed in the image
+- Preserve all column alignment (left, center, right) as observed in the image`;
 
-Math protection rules (apply always):
+const TABLE_LATEX_RULES = String.raw`Math protection rules (apply always):
 - Any cell that contains a math symbol, inequality, operator, or numeric expression must be wrapped in $ $
 - This includes: inequalities (<=, >=, <, >, \leq, \geq), ranges like (a, b] or [a, b), arithmetic expressions, variables, and any LaTeX math command
-- Also convert math symbols into their latex math counterparts.
+- Also convert math symbols into their latex math counterparts: write <= as \leq, >= as \geq, != or <> as \neq, +- as \pm (never leave <= or >= as two characters)
 - Plain text words (e.g. "Sedentary", "Active") must NOT be wrapped in $ $
 - Examples: $\leq 305$, $(305, 817]$, $> 1969$, $x^2$, $\frac{a}{b}$
 
@@ -42,16 +57,34 @@ Formatting rules (apply always):
 - Inside the wrapper use \begin{tabular}{...} ... \end{tabular}
 - Do NOT use booktabs, longtable, or any non-standard packages`;
 
-const FORMULA_STYLE = String.raw`Fidelity rules (highest priority):
+const TABLE_MARKDOWN_RULES = String.raw`Markdown table rules (apply always):
+- Output a GitHub-Flavored Markdown pipe table: a header row, then a delimiter row, then one line per data row
+- Set column alignment in the delimiter row to match the original: :--- left, :---: center, ---: right
+- If the table has no clear header row, use its first row as the header
+- Every row must have the same number of cells as the header
+- Merged cells cannot be merged in Markdown: put the content in the first cell of the span and leave the other covered cells empty
+- Escape any literal | inside a cell as \|
+- Use **bold** and *italic* where the original uses them; colors and border lines cannot be shown in Markdown, so drop them
+- If the table has a title or caption, put it on its own line above the table in bold, e.g. **Table 1: Results**
+- Put footnotes or notes on plain lines below the table
+
+Math rules (apply always):
+- Wrap any math (symbols, inequalities, ranges, expressions, variables) in single dollar signs with LaTeX inside, e.g. $\leq 305$, $(305, 817]$, $x^2$, $\frac{a}{b}$
+- Convert ASCII operators to LaTeX symbols: <= → \leq, >= → \geq, != or <> → \neq, +- → \pm (never leave <= or >= as two characters)
+- Plain text words must NOT be wrapped in $ $
+- Do NOT use HTML tags`;
+
+const FORMULA_FIDELITY = String.raw`Fidelity rules (highest priority):
 - Reproduce the formula EXACTLY as shown — every symbol, subscript, superscript, operator, and limit must match the image precisely
 - Make sure the style and format of the formulas are consistent with the input images.
 - Preserve the exact structure: fractions, integrals, sums, products, matrices, etc. must mirror the image layout
-- Do not simplify, rearrange, or omit any part of the expression
+- Do not simplify, rearrange, or omit any part of the expression`;
 
-Math protection rules (apply always):
+const FORMULA_LATEX_RULES = String.raw`Math protection rules (apply always):
 - All inline math symbols, inequalities, and operators that appear within text or labels must be wrapped in $ $
 - This includes standalone inequalities, variables, Greek letters, and any LaTeX math command appearing inline
 - Examples: $x$, $\leq 0$, $\alpha$, $f(x) = x^2$
+- Write <= as \leq, >= as \geq and != as \neq (never leave them as two characters)
 
 Formatting rules (apply always):
 - Wrap standalone display equations in \begin{equation} ... \end{equation}
@@ -60,9 +93,252 @@ Formatting rules (apply always):
 - Use \begin{cases} for piecewise expressions
 - Use standard amsmath environments only; never use bare $$ delimiters for display math`;
 
+const FORMULA_MARKDOWN_RULES = String.raw`Markdown math rules (apply always) — the output must render in GitHub, Jupyter, Obsidian and Typora (KaTeX/MathJax):
+- Put each standalone display equation in a $$ block, with $$ on its own line before and after the equation
+- Use $ ... $ for inline math inside text; plain words stay outside the dollar signs
+- Write <= as \leq, >= as \geq and != as \neq (never leave them as two characters)
+- For multi-line or aligned equations use \begin{aligned} ... \end{aligned} inside a single $$ block, aligning on & at the = sign
+- Use \begin{cases} for piecewise expressions and \begin{pmatrix} / \begin{bmatrix} for matrices
+- Do NOT use \begin{equation}, \begin{align}, \label or \ref; use only commands that KaTeX and MathJax support
+- Any surrounding text is plain Markdown; do NOT use HTML tags`;
+
+const TABLE_HTML_RULES = String.raw`HTML table rules (apply always):
+- Output one HTML <table> fragment (no <html>, <head>, <body>, <script> or <style> elements)
+- Put a title or caption in <caption>; header rows in <thead> using <th scope="col"> (or scope="row" for row headers); data rows in <tbody>
+- Use colspan and rowspan for merged cells, so every row covers the same number of columns
+- Set column alignment with style="text-align: left|center|right" on the cells
+- Use <strong> and <em> where the original uses bold and italic; keep colors with inline style="color: ..." when present
+- Draw borders only where the original has them, with inline CSS (e.g. style="border-bottom: 1px solid #000" on cells and style="border-collapse: collapse" on the table)
+- Put footnotes in a <tfoot> row spanning all columns
+- Escape &, < and > in cell text as &amp;, &lt; and &gt;
+
+Math rules (apply always) — use MathML for exactly the cells LaTeX would wrap in $ $, so math renders in a math font:
+- Any cell containing a math symbol, inequality, range, operator, variable or numeric expression must be a MathML <math> element; plain words stay plain text
+- Write operators as real symbols inside <mo>: <= → ≤, >= → ≥, != or <> → ≠, +- → ±; < and > become <mo>&lt;</mo> and <mo>&gt;</mo>
+- NEVER write <=, >=, &lt;= or &gt;= as text
+- Use <mn> for numbers, <mi> for variables, and <mo stretchy="false"> for the brackets of ranges
+- Examples:
+  ≤ 305 → <math><mo>≤</mo><mn>305</mn></math>
+  > 1969 → <math><mo>&gt;</mo><mn>1969</mn></math>
+  (305, 817] → <math><mo stretchy="false">(</mo><mn>305</mn><mo>,</mo><mn>817</mn><mo stretchy="false">]</mo></math>
+  x² → <math><msup><mi>x</mi><mn>2</mn></msup></math>
+  a/b → <math><mfrac><mi>a</mi><mi>b</mi></mfrac></math>
+- Do NOT use LaTeX syntax or $ delimiters`;
+
+const FORMULA_HTML_RULES = String.raw`HTML math rules (apply always) — the output must render natively in modern browsers (Chrome, Firefox, Safari) with no scripts:
+- Write every formula as MathML Core: <math display="block"> for standalone equations and <math> for inline math
+- Use <mi> for identifiers, <mn> for numbers, <mo> for operators, <mfrac>, <msqrt>, <mroot>, <msub>, <msup>, <msubsup>, <munderover> for limits, <mtable>/<mtr>/<mtd> for matrices, aligned lines and cases
+- For piecewise functions, use <mo>{</mo> followed by an <mtable>
+- Write operators as real symbols inside <mo>: ≤ ≥ ≠ ± × (never <=, >=, &lt;= or &gt;=); < and > become &lt; and &gt;
+- Any surrounding text goes in plain HTML (<p>, <strong>, <em>); no <html>, <head>, <body>, <script> or <style> elements
+- Do NOT use LaTeX syntax or $ delimiters`;
+
+// Kept as named prompts (used for LaTeX output and by the tests).
+const TABLE_STYLE = TABLE_FIDELITY + '\n\n' + TABLE_LATEX_RULES;
+const FORMULA_STYLE = FORMULA_FIDELITY + '\n\n' + FORMULA_LATEX_RULES;
+
+const FORMATS = {
+  latex:    { name: 'LaTeX',    noun: 'LaTeX code',  table: 'a complete, compilable LaTeX tabular environment', formula: 'compilable LaTeX' },
+  markdown: { name: 'Markdown', noun: 'Markdown',    table: 'a Markdown table',                                  formula: 'Markdown with LaTeX math' },
+  html:     { name: 'HTML',     noun: 'HTML',        table: 'an HTML table',                                     formula: 'HTML with MathML' }
+};
+const FORMAT_IDS = Object.keys(FORMATS);
+const otherFormats = f => FORMAT_IDS.filter(x => x !== f);
+// Sensible default target when converting from a given format.
+const DEFAULT_TARGET = { latex: 'markdown', markdown: 'latex', html: 'latex' };
+const RULES = {
+  table:   { latex: TABLE_LATEX_RULES,   markdown: TABLE_MARKDOWN_RULES,   html: TABLE_HTML_RULES },
+  formula: { latex: FORMULA_LATEX_RULES, markdown: FORMULA_MARKDOWN_RULES, html: FORMULA_HTML_RULES }
+};
+const formatRules = (kind, format) => RULES[kind][format];
+const returnOnly = format => `Return ONLY the ${FORMATS[format].noun} — no explanation, and do not wrap it in \`\`\` code fences.`;
+
+// Image → table, in the chosen format.
+function tablePrompt(format) {
+  const what = `Convert this table image into ${FORMATS[format].table}.`;
+  return `${what}\nYour output must be a faithful reproduction of the table in the image — same structure, same content, same visual style as far as ${FORMATS[format].name} allows.\n${TABLE_FIDELITY}\n\n${formatRules('table', format)}\n${returnOnly(format)}`;
+}
+
+// Image (and/or description) → formula, in the chosen format.
+function formulaImagePrompt(format, hint) {
+  return `Convert this mathematical formula image into clean ${FORMATS[format].formula}.${hint}\nYour output must faithfully and exactly reproduce every symbol, structure, and notation visible in the image.\n${FORMULA_FIDELITY}\n\n${formatRules('formula', format)}\n${returnOnly(format)}`;
+}
+function formulaTextPrompt(format, description) {
+  return `Convert the following mathematical description into clean ${FORMATS[format].formula}, producing output that exactly matches what would be expected for the described expression.\n${formatRules('formula', format)}\n${returnOnly(format)}\n\nDescription: ${description}`;
+}
+
+// Re-express the previous answer in another format (sent as a follow-up turn).
+function switchFormatPrompt(kind, fromFormat, to) {
+  const from = FORMATS[fromFormat].name;
+  return `Convert your previous ${from} answer into ${FORMATS[to].name}. Keep every value, symbol and row exactly; change only the syntax.\n${formatRules(kind, to)}\n${returnOnly(to)}`;
+}
+
+// Pasted text → the other format (Convert tab). Handles tables, math, and general markup.
+function textConversionPrompt(from, to, text) {
+  const general = GENERAL_MARKUP_RULES[to];
+  return `Convert the following ${FORMATS[from].name} into ${FORMATS[to].name}. Keep all content exactly — every value, symbol and word; change only the syntax.
+
+For tables:
+${formatRules('table', to)}
+
+For math:
+${formatRules('formula', to)}
+
+${general}
+
+${returnOnly(to)}
+
+${FORMATS[from].name} to convert:
+${text}`;
+}
+
+// How headings, lists, emphasis, links and code map into each target format.
+const GENERAL_MARKUP_RULES = {
+  markdown: String.raw`Other markup: headings (\section, <h2>) → #/## headings; lists (itemize/enumerate, <ul>/<ol>) → - / 1. lists; bold (\textbf, <strong>) → **bold**; italic (\emph, <em>) → *italic*; links (\href, <a>) → [text](url); code (\texttt, <code>) → inline code in backticks. Drop preamble and layout-only commands (\documentclass, \usepackage, \centering, \vspace).`,
+  latex: String.raw`Other markup: headings (#, <h2>) → \section/\subsection; lists (- / 1., <ul>/<ol>) → itemize/enumerate; bold (**, <strong>) → \textbf; italic (*, <em>) → \emph; links ([text](url), <a>) → \href{url}{text}; code (backticks, <code>) → \texttt. Escape LaTeX special characters (% & _ # $) in plain text. Output a snippet, not a full document (no \documentclass), and list any packages needed in a % comment at the top.`,
+  html: String.raw`Other markup: headings (#, \section) → <h2>/<h3>; lists (- / 1., itemize/enumerate) → <ul>/<ol> with <li>; bold → <strong>; italic → <em>; links → <a href="...">; code → <code>; paragraphs → <p>. Output an HTML fragment (no <html>, <head>, <body>, <script> or <style> elements).`
+};
+
+// Best-effort guess at whether pasted text is LaTeX, Markdown or HTML (null = can't tell).
+function detectSourceFormat(text) {
+  const s = String(text || '');
+  if (!s.trim()) return null;
+  let latex = 0, md = 0, html = 0;
+  const tags = s.match(/<\/?(table|thead|tbody|tfoot|tr|td|th|caption|p|div|span|br|math|mi|mn|mo|mrow|mfrac|msup|msub|h[1-6]|ul|ol|li|strong|em|b|i|a|code|sup|sub)\b[^>]*>/gi) || [];
+  if (tags.length) html += 2 + Math.min(tags.length, 6);
+  if (/\\begin\{[a-zA-Z*]+\}/.test(s)) latex += 3;
+  if (/\\(hline|toprule|midrule|textbf|emph|section|frac|multicolumn|multirow|label|caption)\b/.test(s)) latex += 2;
+  if (/\\\\\s*(\\hline)?\s*$/m.test(s)) latex += 2;
+  if (/&/.test(s) && /\\\\/.test(s)) latex += 1;
+  if (/^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/m.test(s)) md += 4; // pipe-table delimiter row
+  if (/^\s*\|.*\|\s*$/m.test(s)) md += 1;
+  if (/^#{1,6}\s/m.test(s)) md += 2;
+  if (/\*\*[^*\n]+\*\*/.test(s)) md += 1;
+  if (/^\s*\$\$\s*$/m.test(s)) md += 2;
+  if (/\[[^\]\n]+\]\([^)\s]+\)/.test(s)) md += 1;
+  const scores = { latex, markdown: md, html };
+  const best = Math.max(latex, md, html);
+  const winners = FORMAT_IDS.filter(f => scores[f] === best);
+  return best > 0 && winners.length === 1 ? winners[0] : null;
+}
+
+// ── Output clean-up ──────────────────────────────────────────────────────────
+// Safety net for ASCII comparison operators the model may copy from the source
+// (e.g. "<= 305"). They render as two characters instead of ≤ / ≥ / ≠.
+const ASCII_OPS_TEX = [[/<=/g, '\\leq '], [/>=/g, '\\geq '], [/!=/g, '\\neq ']];
+
+function fixMathOperators(text, format) {
+  const s = String(text || '');
+  if (format === 'html') {
+    // "<=" can never start an HTML tag, so it is always the operator.
+    const t = s.replace(/&lt;=/g, '≤').replace(/&gt;=/g, '≥').replace(/<=/g, '≤');
+    // ">=" and "!=" only in text between tags (">=" could be a tag's end followed by "=").
+    return t.split(/(<[^>]*>)/).map(part =>
+      part.startsWith('<') ? part : part.replace(/>=/g, '≥').replace(/!=/g, '≠')
+    ).join('');
+  }
+  // LaTeX / Markdown: only inside $…$ or $$…$$ math, where <= would print as "<=".
+  return s.replace(/\$\$[\s\S]+?\$\$|\$[^$\n]+?\$/g, math =>
+    ASCII_OPS_TEX.reduce((m, [re, cmd]) => m.replace(re, cmd), math).replace(/ +\$/g, '$').replace(/(\\[lg]eq|\\neq) {2,}/g, '$1 ')
+  );
+}
+
+// ── Popup size ────────────────────────────────────────────────────────────────
+// Users resize the popup with grips in the bottom corners. Chrome sizes the
+// popup window to fit the page (up to 800×600), so setting the body size via
+// CSS variables resizes the window. At WIDE_AT px and up the layout switches
+// to two columns; output and chat heights follow the popup height in CSS.
+
+const POPUP_SIZE = { min: { w: 340, h: 420 }, max: { w: 800, h: 600 }, def: { w: 440, h: 580 }, wideAt: 640, step: 20 };
+const SIZE_KEY = 'popupSize';
+
+function clampPopupSize(w, h) {
+  const c = (v, lo, hi, d) => (Number.isFinite(v) ? Math.round(Math.min(hi, Math.max(lo, v))) : d);
+  return {
+    w: c(w, POPUP_SIZE.min.w, POPUP_SIZE.max.w, POPUP_SIZE.def.w),
+    h: c(h, POPUP_SIZE.min.h, POPUP_SIZE.max.h, POPUP_SIZE.def.h)
+  };
+}
+
+let popupSize = { ...POPUP_SIZE.def };
+
+function applyPopupSize(size) {
+  popupSize = clampPopupSize(size?.w, size?.h);
+  const root = document.documentElement.style;
+  root.setProperty('--popup-w', popupSize.w + 'px');
+  root.setProperty('--popup-h', popupSize.h + 'px');
+  document.body.classList.toggle('wide', popupSize.w >= POPUP_SIZE.wideAt);
+  return popupSize;
+}
+
+// localStorage is synchronous, so the saved size applies before first paint.
+function loadPopupSize() {
+  try { return JSON.parse(localStorage.getItem(SIZE_KEY)) || POPUP_SIZE.def; } catch (_) { return POPUP_SIZE.def; }
+}
+function savePopupSize() {
+  try { localStorage.setItem(SIZE_KEY, JSON.stringify(popupSize)); } catch (_) { /* storage unavailable: size just isn't remembered */ }
+}
+
+function showSizeBadge(visible) {
+  const badge = $('sizeBadge');
+  if (!badge) return;
+  badge.hidden = !visible;
+  badge.textContent = `${popupSize.w} × ${popupSize.h}`;
+}
+
+// dir = +1 for the right grip (drag right to widen), -1 for the left grip (drag left to widen).
+// Screen coordinates are used because the popup window itself moves/grows while dragging.
+function setupResizeGrip(grip, dir) {
+  if (!grip) return;
+  let start = null;
+  grip.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    start = { x: e.screenX, y: e.screenY, w: popupSize.w, h: popupSize.h };
+    grip.setPointerCapture?.(e.pointerId);
+    grip.classList.add('dragging'); document.body.classList.add('resizing');
+    showSizeBadge(true);
+  });
+  grip.addEventListener('pointermove', e => {
+    if (!start) return;
+    applyPopupSize({ w: start.w + dir * (e.screenX - start.x), h: start.h + (e.screenY - start.y) });
+    showSizeBadge(true);
+  });
+  const end = () => {
+    if (!start) return;
+    start = null;
+    grip.classList.remove('dragging'); document.body.classList.remove('resizing');
+    showSizeBadge(false);
+    savePopupSize();
+  };
+  grip.addEventListener('pointerup', end);
+  grip.addEventListener('pointercancel', end);
+  grip.addEventListener('lostpointercapture', end);
+  grip.addEventListener('dblclick', () => { applyPopupSize(POPUP_SIZE.def); savePopupSize(); });
+  // Keyboard: arrows resize, Home resets.
+  grip.addEventListener('keydown', e => {
+    const s = POPUP_SIZE.step;
+    const delta = { ArrowRight: [dir * s, 0], ArrowLeft: [-dir * s, 0], ArrowDown: [0, s], ArrowUp: [0, -s] }[e.key];
+    if (e.key === 'Home') { applyPopupSize(POPUP_SIZE.def); }
+    else if (delta) { applyPopupSize({ w: popupSize.w + delta[0], h: popupSize.h + delta[1] }); }
+    else return;
+    e.preventDefault();
+    savePopupSize();
+  });
+}
+
+function initPopupResize() {
+  setupResizeGrip($('resizeGripLeft'), -1);
+  setupResizeGrip($('resizeGripRight'), +1);
+}
+
+// Apply the remembered size immediately (this script loads at the end of <body>).
+applyPopupSize(loadPopupSize());
+
 // ── Init ──────────────────────────────────────────────────────────────────────
 
 document.addEventListener('DOMContentLoaded', async () => {
+  initPopupResize();
   await initKeyManager();
   await restorePersistedInputs();
   await renderHistory();
@@ -74,6 +350,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
       tab.classList.add('active');
       $(`panel-${activeTab}`).classList.add('active');
+      updateFormatSwitchVisibility();
       restoreTabView(activeTab);
     });
   });
@@ -90,6 +367,24 @@ document.addEventListener('DOMContentLoaded', async () => {
     $('mathInput').value = ''; updateFormulaBtn(); saveInput();
   });
 
+  document.querySelectorAll('#formatSwitch [data-format]').forEach(btn =>
+    btn.addEventListener('click', () => setOutputFormat(btn.dataset.format)));
+
+  $('convertInput').addEventListener('input', () => { onConvertInputChanged(); saveInput(); });
+  $('convertFrom').addEventListener('change', () => {
+    convertSource = $('convertFrom').value; onConvertInputChanged();
+  });
+  $('convertTo').addEventListener('change', () => {
+    convertTarget = $('convertTo').value; convertTargetPinned = true; onConvertInputChanged();
+  });
+  $('convertText').addEventListener('click', convertText);
+  $('clearConvertText').addEventListener('click', () => {
+    $('convertInput').value = ''; convertTargetPinned = false; onConvertInputChanged(); saveInput();
+  });
+
+  document.querySelectorAll('#viewSwitch [data-view]').forEach(btn =>
+    btn.addEventListener('click', () => setOutputView(btn.dataset.view)));
+  setOutputView(loadOutputView(), { save: false });
   $('clearOutput').addEventListener('click', clearAll);
   $('clearChat').addEventListener('click', clearChatOnly);
 
@@ -111,20 +406,65 @@ document.addEventListener('DOMContentLoaded', async () => {
 // ── Persist inputs ────────────────────────────────────────────────────────────
 
 async function saveInput() {
-  await chrome.storage.local.set({ [SK.mathInput]: $('mathInput').value });
+  await chrome.storage.local.set({ [SK.mathInput]: $('mathInput').value, [SK.convertInput]: $('convertInput').value });
 }
 
 async function restorePersistedInputs() {
-  const data = await chrome.storage.local.get([SK.mathInput]);
-  if (data[SK.mathInput]) { $('mathInput').value = data[SK.mathInput]; updateFormulaBtn(); }
+  const data = await chrome.storage.local.get([SK.mathInput, SK.outputFormat, SK.convertInput]);
+  if (data[SK.mathInput]) $('mathInput').value = data[SK.mathInput];
+  if (data[SK.convertInput]) $('convertInput').value = data[SK.convertInput];
+  setOutputFormat(FORMATS[data[SK.outputFormat]] ? data[SK.outputFormat] : 'latex', { save: false });
+  onConvertInputChanged();
+  updateFormatSwitchVisibility();
+}
+
+// ── Output format ─────────────────────────────────────────────────────────────
+
+function setOutputFormat(format, { save = true } = {}) {
+  if (!FORMATS[format]) return;
+  outputFormat = format;
+  document.querySelectorAll('#formatSwitch [data-format]').forEach(b => {
+    const on = b.dataset.format === format;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', String(on));
+  });
+  updateBtns();
+  if (save) chrome.storage.local.set({ [SK.outputFormat]: format });
+}
+
+// The switch applies to the Table and Formula tabs; the Convert tab has its own direction picker.
+function updateFormatSwitchVisibility() {
+  $('formatRow').hidden = activeTab === 'convert';
+}
+
+// Source format the Convert tab will use: the user's choice, else detected, else a guess.
+function convertSourceFormat() {
+  if (convertSource !== 'auto') return convertSource;
+  return detectSourceFormat($('convertInput').value) || (convertTarget === 'latex' ? 'markdown' : 'latex');
+}
+
+function onConvertInputChanged() {
+  const text = $('convertInput').value;
+  const detected = convertSource === 'auto' ? detectSourceFormat(text) : null;
+  const from = convertSourceFormat();
+  if (!convertTargetPinned && (convertSource !== 'auto' || detected)) convertTarget = DEFAULT_TARGET[from];
+  $('convertFrom').value = convertSource;
+  $('convertTo').value = convertTarget;
+  const same = from === convertTarget ? ` It will be cleaned up as ${FORMATS[from].name}.` : '';
+  $('convertDetect').textContent = !text.trim() ? ''
+    : convertSource !== 'auto' ? same.trim()
+    : detected ? `Detected ${FORMATS[detected].name}.${same}`
+    : `Couldn't tell the format; treating it as ${FORMATS[from].name}. Choose it under "From" if that's wrong.`;
+  updateBtns();
 }
 
 // ── History ───────────────────────────────────────────────────────────────────
 
-async function addToHistory(tab, latex, summary) {
+// Entries keep the result in `latex` (historical field name) plus its `format`.
+async function addToHistory(tab, latex, summary, format = 'latex') {
   const { [SK.history]: existing = [] } = await chrome.storage.local.get(SK.history);
   const entry = {
-    id: Date.now(), tab, latex, summary,
+    id: Date.now(), tab, latex, summary, format,
     time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
   };
   await chrome.storage.local.set({ [SK.history]: [entry, ...existing].slice(0, MAX_HISTORY) });
@@ -134,15 +474,18 @@ async function addToHistory(tab, latex, summary) {
 
 // Update the LaTeX of one saved entry. If it has since been pushed out of the
 // list (only MAX_HISTORY are kept), there is nothing to update.
-async function updateHistoryEntry(id, latex) {
+async function updateHistoryEntry(id, latex, format) {
   if (id == null) return;
   const { [SK.history]: items = [] } = await chrome.storage.local.get(SK.history);
   const entry = items.find(i => i.id === id);
   if (!entry) return;
   entry.latex = latex;
+  if (format) entry.format = format;
   await chrome.storage.local.set({ [SK.history]: items });
   await renderHistory();
 }
+
+const TAB_LABELS = { table: '⊞ Table', formula: '∑ Formula', convert: '⇄ Convert' };
 
 async function renderHistory() {
   const { [SK.history]: items = [] } = await chrome.storage.local.get(SK.history);
@@ -156,17 +499,20 @@ async function renderHistory() {
     el.innerHTML = `
       <span class="history-num">#${idx + 1}</span>
       <div class="history-item-content">
-        <div class="history-tab-label">${item.tab === 'table' ? '⊞ Table' : '∑ Formula'}</div>
+        <div class="history-tab-label">${TAB_LABELS[item.tab] || '∑ Formula'} · ${FORMATS[item.format || 'latex'].name}</div>
         <div class="history-preview">${esc(item.latex.slice(0, 80))}${item.latex.length > 80 ? '…' : ''}</div>
       </div>
       <span class="history-time">${item.time}</span>`;
     el.addEventListener('click', () => {
+      if (!state[item.tab]) return;
       activeTab = item.tab;
       document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
       document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
       document.querySelector(`[data-tab="${item.tab}"]`).classList.add('active');
       $(`panel-${item.tab}`).classList.add('active');
-      showOutput(item.latex);
+      updateFormatSwitchVisibility();
+      state[item.tab].format = item.format || 'latex';
+      showOutput(item.latex, state[item.tab].format);
       showChatSection();
       state[item.tab].history = [
         { role: 'user', content: `Previously converted: ${item.summary}` },
@@ -624,7 +970,8 @@ function clearImage(tabKey) {
 }
 
 function handleGlobalPaste(e) {
-  if (document.activeElement === $('mathInput') || document.activeElement === $('chatInput')) return;
+  if (activeTab === 'convert') return;
+  if ([$('mathInput'), $('chatInput'), $('convertInput')].includes(document.activeElement)) return;
   const items = e.clipboardData?.items;
   if (!items) return;
   for (const item of items) {
@@ -639,7 +986,16 @@ function handleGlobalPaste(e) {
 
 function flash(dzId) { const dz = $(dzId); dz.classList.add('dragover'); setTimeout(() => dz.classList.remove('dragover'), 450); }
 
-function updateBtns() { $('convertTable').disabled = !state.table.base64; updateFormulaBtn(); }
+function updateBtns() {
+  $('convertTable').disabled = !state.table.base64;
+  updateFormulaBtn();
+  $('convertText').disabled = !$('convertInput').value.trim();
+  // Don't relabel a button while it shows "Converting…".
+  const label = (id, text) => { if (!$(id).classList.contains('loading')) $(id).textContent = text; };
+  label('convertTable', `Convert Table → ${FORMATS[outputFormat].name}`);
+  label('convertFormula', `Convert Formula → ${FORMATS[outputFormat].name}`);
+  label('convertText', `Convert to ${FORMATS[convertTarget].name}`);
+}
 function updateFormulaBtn() { $('convertFormula').disabled = !(state.formula.base64 || $('mathInput').value.trim()); }
 
 // ── Convert: Table ────────────────────────────────────────────────────────────
@@ -655,17 +1011,19 @@ async function convertTable() {
   hideOutput(); hideStatus(); hideChatSection();
   state.table.history = [];
   state.table.historyId = null;
+  const format = outputFormat;
 
   try {
     const userContent = [
       { type: 'image', source: { type: 'base64', media_type: state.table.mediaType, data: state.table.base64 } },
-      { type: 'text', text: `Convert this table image into a complete, compilable LaTeX tabular environment.\nYour output must be a pixel-perfect faithful reproduction of the table in the image — same structure, same content, same visual style.\n${TABLE_STYLE}\nReturn ONLY the LaTeX code — no explanation, no markdown fences.` }
+      { type: 'text', text: tablePrompt(format) }
     ];
     state.table.history = [{ role: 'user', content: userContent }];
-    const latex = await callAI(apiKey, state.table.history);
-    state.table.history.push({ role: 'assistant', content: latex });
-    showOutput(latex); showChatSection();
-    state.table.historyId = await addToHistory('table', latex, 'table image');
+    const result = fixMathOperators(await callAI(apiKey, state.table.history), format);
+    state.table.history.push({ role: 'assistant', content: result });
+    state.table.format = format;
+    showOutput(result, format); showChatSection();
+    state.table.historyId = await addToHistory('table', result, 'table image', format);
   } catch (err) {
     showStatus('Error: ' + err.message, 'error');
   } finally {
@@ -690,6 +1048,7 @@ async function convertFormula() {
   hideOutput(); hideStatus(); hideChatSection();
   state.formula.history = [];
   state.formula.historyId = null;
+  const format = outputFormat;
 
   try {
     let userContent;
@@ -697,16 +1056,17 @@ async function convertFormula() {
       const hint = textInput ? `\nAdditional context: "${textInput}"` : '';
       userContent = [
         { type: 'image', source: { type: 'base64', media_type: state.formula.mediaType, data: state.formula.base64 } },
-        { type: 'text', text: `Convert this mathematical formula image into clean, compilable LaTeX.${hint}\nYour output must faithfully and exactly reproduce every symbol, structure, and notation visible in the image.\n${FORMULA_STYLE}\nReturn ONLY the LaTeX code — no explanation, no markdown fences.` }
+        { type: 'text', text: formulaImagePrompt(format, hint) }
       ];
     } else {
-      userContent = `Convert the following mathematical description into clean, compilable LaTeX, producing output that exactly matches what would be expected for the described expression.\n${FORMULA_STYLE}\nReturn ONLY the LaTeX code — no explanation, no markdown fences.\n\nDescription: ${textInput}`;
+      userContent = formulaTextPrompt(format, textInput);
     }
     state.formula.history = [{ role: 'user', content: userContent }];
-    const latex = await callAI(apiKey, state.formula.history);
-    state.formula.history.push({ role: 'assistant', content: latex });
-    showOutput(latex); showChatSection();
-    state.formula.historyId = await addToHistory('formula', latex, hasImage ? 'formula image' : textInput.slice(0, 50));
+    const result = fixMathOperators(await callAI(apiKey, state.formula.history), format);
+    state.formula.history.push({ role: 'assistant', content: result });
+    state.formula.format = format;
+    showOutput(result, format); showChatSection();
+    state.formula.historyId = await addToHistory('formula', result, hasImage ? 'formula image' : textInput.slice(0, 50), format);
   } catch (err) {
     showStatus('Error: ' + err.message, 'error');
   } finally {
@@ -714,44 +1074,119 @@ async function convertFormula() {
   }
 }
 
-// ── Chat ──────────────────────────────────────────────────────────────────────
+// ── Convert: pasted LaTeX ⇄ Markdown ─────────────────────────────────────────
 
-async function sendChatMessage() {
+async function convertText() {
   const apiKey = await getActiveApiKey();
   if (!apiKey) { showStatus('Please add and select an API key first.', 'error'); return; }
-  const input = $('chatInput').value.trim();
-  if (!input) return;
+  const text = $('convertInput').value.trim();
+  if (!text) { showStatus('Paste some LaTeX or Markdown to convert.', 'error'); return; }
+  const to = convertTarget, from = convertSourceFormat();
+
+  setLoading('convertText', true);
+  hideOutput(); hideStatus(); hideChatSection();
+  state.convert.history = [];
+  state.convert.historyId = null;
+
+  try {
+    state.convert.history = [{ role: 'user', content: textConversionPrompt(from, to, text) }];
+    const result = fixMathOperators(await callAI(apiKey, state.convert.history), to);
+    state.convert.history.push({ role: 'assistant', content: result });
+    state.convert.format = to;
+    showOutput(result, to); showChatSection();
+    state.convert.historyId = await addToHistory('convert', result, `${FORMATS[from].name} → ${FORMATS[to].name}`, to);
+  } catch (err) {
+    showStatus('Error: ' + err.message, 'error');
+  } finally {
+    setLoading('convertText', false);
+  }
+}
+
+// ── Follow-ups: chat refinements and LaTeX ⇄ Markdown switch ─────────────────
+
+// Send one more user turn in the active tab's conversation and show the reply.
+//   content  — what the model receives
+//   display  — short text shown in the chat bubble (defaults to content)
+//   format   — format of the reply (defaults to the conversation's current format)
+// On failure the turn is rolled back so a retry doesn't send it twice.
+// Returns true on success.
+let conversationBusy = false;
+
+async function continueConversation({ content, display, format }) {
+  // One follow-up at a time: a chat message and a format switch sent together
+  // would interleave in the same history.
+  if (conversationBusy) { showStatus('Please wait for the current reply to finish.', 'error'); return false; }
+  const apiKey = await getActiveApiKey();
+  if (!apiKey) { showStatus('Please add and select an API key first.', 'error'); return false; }
   // Capture which conversation this message belongs to before awaiting, in case
   // the user switches tabs or opens another history item while it's in flight.
   const tab = activeTab;
   const history = state[tab].history;
   const historyId = state[tab].historyId;
-  if (!history.length) return;
+  if (!history.length) return false;
+  const replyFormat = format || state[tab].format;
 
-  const userMsg = { role: 'user', content: input };
+  const userMsg = { role: 'user', content, display: display || content };
+  conversationBusy = true;
   history.push(userMsg);
-  const userBubble = appendBubble('user', input);
-  $('chatInput').value = ''; $('chatInput').style.height = 'auto';
-  $('sendChat').disabled = true;
+  const userBubble = appendBubble('user', userMsg.display);
   hideStatus();
   const typing = appendTyping();
   try {
-    const refined = await callAI(apiKey, history);
-    history.push({ role: 'assistant', content: refined });
+    const reply = fixMathOperators(await callAI(apiKey, history), replyFormat);
+    history.push({ role: 'assistant', content: reply });
     typing.remove();
-    if (state[tab].history === history && activeTab === tab) { appendBubble('assistant', refined); showOutput(refined); }
-    await updateHistoryEntry(historyId, refined);
+    if (state[tab].history === history) {
+      state[tab].format = replyFormat;
+      if (activeTab === tab) { appendBubble('assistant', reply); showOutput(reply, replyFormat); }
+    }
+    await updateHistoryEntry(historyId, reply, replyFormat);
+    return true;
   } catch (err) {
     typing.remove();
-    // Roll back the unanswered message so a retry doesn't send it twice,
-    // and give the text back to the user.
     const i = history.lastIndexOf(userMsg);
     if (i !== -1) history.splice(i, 1);
     userBubble.remove();
-    if (!$('chatInput').value) $('chatInput').value = input;
     showStatus('Error: ' + err.message, 'error');
+    return false;
+  } finally {
+    conversationBusy = false;
+  }
+}
+
+async function sendChatMessage() {
+  const input = $('chatInput').value.trim();
+  if (!input || !state[activeTab].history.length) return;
+  $('chatInput').value = ''; $('chatInput').style.height = 'auto';
+  $('sendChat').disabled = true;
+  try {
+    const ok = await continueConversation({ content: input });
+    // Give the text back so the user can retry.
+    if (!ok && !$('chatInput').value) $('chatInput').value = input;
   } finally {
     $('sendChat').disabled = false;
+  }
+}
+
+// Re-express the current result in another format, keeping the conversation.
+async function switchOutputFormat(to) {
+  const tab = activeTab;
+  const from = state[tab].format;
+  if (!state[tab].history.length || !FORMATS[to] || to === from) return;
+  // The Convert tab may hold tables, math or prose; treat it like a table+math mix.
+  const kind = tab === 'formula' ? 'formula' : 'table';
+  const buttons = Array.from($('swapGroup').querySelectorAll('button'));
+  buttons.forEach(b => { b.disabled = true; if (b.dataset.to === to) b.textContent = 'Converting…'; });
+  try {
+    await continueConversation({
+      content: tab === 'convert'
+        ? textConversionPrompt(from, to, 'Your previous answer (above).')
+        : switchFormatPrompt(kind, from, to),
+      display: `⇄ Convert to ${FORMATS[to].name}`,
+      format: to
+    });
+  } finally {
+    updateSwapButtons();
   }
 }
 
@@ -823,6 +1258,7 @@ async function callAI(keyObj, messages) {
     messages = withoutImages(messages);
   }
 
+  messages = messages.map(m => ({ role: m.role, content: m.content }));
   const ctx = { provider, model, apiKey: keyObj.value };
   let text;
   switch (provider.format) {
@@ -1057,10 +1493,56 @@ async function callReplicate(ctx, messages) {
 
 // ── UI ────────────────────────────────────────────────────────────────────────
 
-function showOutput(latex) {
-  $('outputCode').textContent = latex;
+function showOutput(content, format = state[activeTab]?.format || 'latex') {
+  $('outputCode').textContent = content;
+  $('outputLabel').textContent = `${FORMATS[format].name} Output`;
   $('outputSection').classList.add('visible');
+  shownFormat = format;
+  updateSwapButtons(format);
+  refreshPreview();
   hideStatus();
+}
+
+// ── Code / Preview ───────────────────────────────────────────────────────────
+
+function loadOutputView() {
+  try { return localStorage.getItem('outputView') === 'preview' ? 'preview' : 'code'; } catch (_) { return 'code'; }
+}
+
+function setOutputView(view, { save = true } = {}) {
+  outputView = view === 'preview' ? 'preview' : 'code';
+  document.querySelectorAll('#viewSwitch [data-view]').forEach(b => {
+    const on = b.dataset.view === outputView;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', String(on));
+  });
+  $('outputCode').hidden = outputView === 'preview';
+  $('outputPreview').hidden = outputView !== 'preview';
+  refreshPreview();
+  if (save) { try { localStorage.setItem('outputView', outputView); } catch (_) {} }
+}
+
+// Render the current output into the sandboxed preview frame (only when visible).
+function refreshPreview() {
+  const frame = $('outputPreview');
+  if (outputView !== 'preview') return;
+  if (typeof buildPreviewDocument !== 'function') { frame.srcdoc = '<p>Preview unavailable.</p>'; return; }
+  frame.srcdoc = buildPreviewDocument($('outputCode').textContent, shownFormat);
+}
+
+// One "⇄ <format>" button per format the current output can be converted to.
+function updateSwapButtons(format = state[activeTab]?.format || 'latex') {
+  const group = $('swapGroup');
+  group.innerHTML = '';
+  for (const to of otherFormats(format)) {
+    const b = document.createElement('button');
+    b.className = 'btn-swap';
+    b.dataset.to = to;
+    b.textContent = `⇄ ${FORMATS[to].name}`;
+    b.title = `Convert this output to ${FORMATS[to].name}`;
+    b.addEventListener('click', () => switchOutputFormat(to));
+    group.appendChild(b);
+  }
 }
 
 function hideOutput() { $('outputSection').classList.remove('visible'); }
@@ -1083,9 +1565,9 @@ function restoreTabView(tab) {
   if (!history.length) { hideOutput(); hideChatSection(); return; }
   const last = [...history].reverse().find(m => m.role === 'assistant');
   if (last) {
-    showOutput(typeof last.content === 'string' ? last.content : '');
+    showOutput(typeof last.content === 'string' ? last.content : '', state[tab].format);
     showChatSection();
-    history.slice(2).forEach(m => appendBubble(m.role, typeof m.content === 'string' ? m.content : '[image]'));
+    history.slice(2).forEach(m => appendBubble(m.role, m.display || (typeof m.content === 'string' ? m.content : '[image]')));
   }
 }
 

@@ -15,7 +15,7 @@ const EXT = path.join(__dirname, '..', 'latex-extension');
 function fakeEl(id, tagName = 'div') {
   const el = {
     id, tagName: tagName.toUpperCase(), value: '', hidden: false, label: '', textContent: '', placeholder: '', disabled: false,
-    style: {}, dataset: {}, children: [], parent: null, scrollTop: 0, scrollHeight: 0,
+    style: { setProperty(k, v) { this[k] = v; } }, dataset: {}, children: [], listeners: {}, parent: null, scrollTop: 0, scrollHeight: 0,
     classList: {
       _s: new Set(),
       add(...c) { c.forEach(x => this._s.add(x)); },
@@ -28,7 +28,9 @@ function fakeEl(id, tagName = 'div') {
     get innerHTML() { return el._html || ''; },
     insertBefore(c) { return el.appendChild(c); },
     remove() { if (el.parent) el.parent.children = el.parent.children.filter(x => x !== el); },
-    addEventListener() {},
+    addEventListener(type, fn) { (el.listeners[type] ||= []).push(fn); },
+    fire(type, ev = {}) { (el.listeners[type] || []).forEach(fn => fn({ preventDefault() {}, ...ev })); },
+    setPointerCapture() {},
     querySelector() { return fakeEl(); },
     // Only tag selectors (e.g. 'option') are needed by the code under test.
     querySelectorAll(sel) {
@@ -41,7 +43,14 @@ function fakeEl(id, tagName = 'div') {
   return el;
 }
 const els = {};
+const memoryStorage = () => {
+  const m = new Map();
+  return { getItem: k => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: k => m.delete(k) };
+};
 const document = {
+  compatMode: 'CSS1Compat', // popup.html has <!DOCTYPE html>; KaTeX checks this
+  documentElement: fakeEl('html', 'html'),
+  body: fakeEl('body', 'body'),
   addEventListener() {},
   getElementById: id => (els[id] ||= fakeEl(id)),
   createElement: tag => fakeEl(undefined, tag),
@@ -55,7 +64,7 @@ let store = {};
 const calls = [];
 let nextResp = null;
 const sandbox = {
-  console, setTimeout, clearTimeout, AbortController, URL, document,
+  console, setTimeout, clearTimeout, AbortController, URL, document, localStorage: memoryStorage(),
   navigator: { clipboard: { writeText: async () => {} } },
   chrome: { storage: { local: {
     get: async k => { const o = {}; (Array.isArray(k) ? k : [k]).forEach(x => { if (x in store) o[x] = structuredClone(store[x]); }); return o; },
@@ -69,6 +78,10 @@ const sandbox = {
   }
 };
 vm.createContext(sandbox);
+// Vendored libraries + preview renderer, loaded the way popup.html loads them.
+for (const f of ['vendor/katex.min.js', 'vendor/marked.umd.js', 'preview.js']) {
+  vm.runInContext(fs.readFileSync(path.join(EXT, f), 'utf8'), sandbox, { filename: f });
+}
 vm.runInContext(
   fs.readFileSync(path.join(EXT, 'providers.js'), 'utf8') + '\n' +
   fs.readFileSync(path.join(EXT, 'popup.js'), 'utf8') +
@@ -501,6 +514,508 @@ test('loaded models appear in the dropdown and can be chosen', async () => {
   els.newKeyModelSelect.value = 'gpt-6-astra';
   await g('saveKeyForm()');
   assert.strictEqual(store.apiKeys[0].model, 'gpt-6-astra');
+});
+
+// ── LaTeX ⇄ Markdown ─────────────────────────────────────────────────────────
+const ANTHROPIC_KEY = { id: 'k1', name: 'K', value: 'sk-ant-api03-zzzzzzzzzzzzzzzz', provider: 'anthropic', model: '' };
+const anthropicReply = text => ({ status: 200, body: { content: [{ type: 'text', text }] } });
+const lastPrompt = () => {
+  const msgs = JSON.parse(calls[calls.length - 1].init.body).messages;
+  const c = msgs[msgs.length - 1].content;
+  return typeof c === 'string' ? c : c.filter(b => b.type === 'text').map(b => b.text).join('');
+};
+function freshUI() {
+  freshForm();
+  for (const id of ['outputCode', 'outputLabel', 'outputSection', 'swapGroup', 'chatMessages', 'chatSection', 'chatInput', 'sendChat',
+    'convertTable', 'convertFormula', 'convertText', 'convertInput', 'convertFrom', 'convertTo', 'convertDetect', 'mathInput', 'formatRow',
+    'historyList', 'historyEmpty']) els[id] = fakeEl(id);
+  store = { apiKeys: [ANTHROPIC_KEY], activeKeyId: 'k1', saved_requests: [] };
+  const st = g('__state');
+  for (const tab of ['table', 'formula', 'convert']) { st[tab].history = []; st[tab].historyId = null; }
+  st.table.base64 = 'AAAA'; st.formula.base64 = null;
+  g('setOutputFormat')('latex', { save: false });
+  vm.runInContext("convertSource = 'auto'; convertTarget = 'markdown'; convertTargetPinned = false;", sandbox);
+  return st;
+}
+const swapLabels = () => els.swapGroup.children.map(b => b.textContent);
+
+test('prompts for each format ask for the right syntax', () => {
+  const md = g('tablePrompt')('markdown'), tex = g('tablePrompt')('latex');
+  assert.match(md, /GitHub-Flavored Markdown pipe table/);
+  assert.match(md, /Reproduce EVERY cell value/);
+  assert(!md.includes('\\begin{tabular}'));
+  assert.match(tex, /\\begin\{tabular\}/);
+  assert(!tex.includes('pipe table'));
+  const fmd = g('formulaTextPrompt')('markdown', 'x squared');
+  assert.match(fmd, /\$\$ block/); assert.match(fmd, /\\begin\{aligned\}/); assert.match(fmd, /Description: x squared/);
+  const html = g('tablePrompt')('html'), fhtml = g('formulaTextPrompt')('html', 'x squared');
+  assert.match(html, /into an HTML table/); assert.match(html, /colspan and rowspan/); assert.match(html, /MathML/);
+  assert.match(fhtml, /MathML Core/); assert.match(fhtml, /<math display="block">/);
+  assert(!html.includes('pipe table') && !html.includes('\\begin{tabular}'));
+  for (const s of [md, tex, fmd, html, fhtml, g('switchFormatPrompt')('table', 'latex', 'markdown'),
+    g('textConversionPrompt')('latex', 'markdown', 'x'), g('textConversionPrompt')('html', 'latex', 'x')]) {
+    assert(!/[\f\v\b]/.test(s), 'control character in prompt');
+    assert(!/\\`/.test(s), 'stray \\` in prompt');
+  }
+});
+
+test('detectSourceFormat recognises LaTeX and Markdown', () => {
+  const D = g('detectSourceFormat');
+  assert.strictEqual(D('\\begin{tabular}{cc}\na & b \\\\ \\hline\n\\end{tabular}'), 'latex');
+  assert.strictEqual(D('\\begin{equation} E = mc^2 \\end{equation}'), 'latex');
+  assert.strictEqual(D('| a | b |\n|:---|---:|\n| 1 | 2 |'), 'markdown');
+  assert.strictEqual(D('## Results\n\nSome **bold** text'), 'markdown');
+  assert.strictEqual(D('$$\nx^2\n$$'), 'markdown');
+  assert.strictEqual(D('<table><tr><th>a</th><td>1</td></tr></table>'), 'html');
+  assert.strictEqual(D('<p>Energy: <math><mi>E</mi><mo>=</mo><mi>m</mi><msup><mi>c</mi><mn>2</mn></msup></math></p>'), 'html');
+  assert.strictEqual(D('if a < b and c > d'), null, 'comparison signs are not tags');
+  assert.strictEqual(D('just some words'), null);
+  assert.strictEqual(D(''), null);
+});
+
+test('Markdown output: table conversion uses the Markdown prompt and records the format', async () => {
+  const st = freshUI();
+  g('setOutputFormat')('markdown', { save: false });
+  assert.strictEqual(els.convertTable.textContent, 'Convert Table → Markdown');
+  calls.length = 0; nextResp = anthropicReply('| a | b |\n|---|---|\n| 1 | 2 |');
+  await g('convertTable()');
+  assert.match(lastPrompt(), /Convert this table image into a Markdown table/);
+  assert.strictEqual(els.outputLabel.textContent, 'Markdown Output');
+  assert.deepStrictEqual(swapLabels(), ['⇄ LaTeX', '⇄ HTML']);
+  assert.strictEqual(st.table.format, 'markdown');
+  assert.strictEqual(store.saved_requests[0].format, 'markdown');
+});
+
+test('⇄ switch converts the current output to the other format, keeping the conversation', async () => {
+  const st = freshUI();
+  g('__setTab')('table');
+  calls.length = 0; nextResp = anthropicReply('\\begin{tabular}{cc} a & b \\\\ \\end{tabular}');
+  await g('convertTable()');
+  assert.strictEqual(st.table.format, 'latex');
+  assert.deepStrictEqual(swapLabels(), ['⇄ Markdown', '⇄ HTML']);
+
+  nextResp = anthropicReply('| a | b |\n|---|---|');
+  await g('switchOutputFormat')('markdown');
+  const body = JSON.parse(calls[calls.length - 1].init.body);
+  assert.strictEqual(body.messages.length, 3, 'image turn + LaTeX answer + switch request');
+  assert(body.messages.every(m => Object.keys(m).sort().join() === 'content,role'), 'UI-only fields leaked to the API');
+  assert.match(lastPrompt(), /Convert your previous LaTeX answer into Markdown/);
+  assert.strictEqual(st.table.format, 'markdown');
+  assert.strictEqual(els.outputCode.textContent, '| a | b |\n|---|---|');
+  assert.strictEqual(els.outputLabel.textContent, 'Markdown Output');
+  assert.strictEqual(store.saved_requests[0].format, 'markdown');
+  assert.strictEqual(store.saved_requests[0].latex, '| a | b |\n|---|---|');
+  assert.strictEqual(st.table.history[2].display, '⇄ Convert to Markdown');
+
+  // On to HTML, then back to LaTeX.
+  nextResp = anthropicReply('<table><tr><td>a</td><td>b</td></tr></table>');
+  await g('switchOutputFormat')('html');
+  assert.match(lastPrompt(), /Convert your previous Markdown answer into HTML/);
+  assert.match(lastPrompt(), /colspan and rowspan/);
+  assert.strictEqual(st.table.format, 'html');
+  assert.strictEqual(els.outputLabel.textContent, 'HTML Output');
+  assert.deepStrictEqual(swapLabels(), ['⇄ LaTeX', '⇄ Markdown']);
+
+  nextResp = anthropicReply('\\begin{tabular}{cc} a & b \\\\ \\end{tabular}');
+  await g('switchOutputFormat')('latex');
+  assert.match(lastPrompt(), /Convert your previous HTML answer into LaTeX/);
+  assert.strictEqual(st.table.format, 'latex');
+  assert.strictEqual(store.saved_requests[0].format, 'latex');
+});
+
+test('a failed ⇄ switch leaves the output and format unchanged', async () => {
+  const st = freshUI();
+  g('__setTab')('table');
+  nextResp = anthropicReply('LATEX');
+  await g('convertTable()');
+  nextResp = { status: 500, body: { error: { message: 'boom' } } };
+  await g('switchOutputFormat')('html');
+  assert.strictEqual(st.table.format, 'latex');
+  assert.strictEqual(st.table.history.length, 2);
+  assert.strictEqual(els.outputCode.textContent, 'LATEX');
+  assert.match(els.status.textContent, /boom/);
+  assert.deepStrictEqual(swapLabels(), ['⇄ Markdown', '⇄ HTML']);
+  assert(els.swapGroup.children.every(b => !b.disabled), 'swap buttons re-enabled');
+});
+
+test('Convert tab: pasted LaTeX is detected and converted to Markdown', async () => {
+  const st = freshUI();
+  g('__setTab')('convert');
+  els.convertInput.value = '\\begin{tabular}{cc}\na & b \\\\ \\hline\n\\end{tabular}';
+  g('onConvertInputChanged()');
+  assert.strictEqual(els.convertTo.value, 'markdown');
+  assert.strictEqual(els.convertText.textContent, 'Convert to Markdown');
+  assert.match(els.convertDetect.textContent, /Detected LaTeX/);
+  calls.length = 0; nextResp = anthropicReply('| a | b |\n|---|---|');
+  await g('convertText()');
+  const p = lastPrompt();
+  assert.match(p, /Convert the following LaTeX into Markdown/);
+  assert(p.includes('a & b'), 'pasted text missing from prompt');
+  assert.strictEqual(st.convert.format, 'markdown');
+  assert.strictEqual(store.saved_requests[0].tab, 'convert');
+  assert.strictEqual(store.saved_requests[0].summary, 'LaTeX → Markdown');
+});
+
+test('Convert tab: Markdown is detected and converted to LaTeX; a manual choice wins', async () => {
+  freshUI();
+  g('__setTab')('convert');
+  els.convertInput.value = '| a | b |\n|---|---|\n| 1 | 2 |';
+  g('onConvertInputChanged()');
+  assert.strictEqual(els.convertTo.value, 'latex');
+  calls.length = 0; nextResp = anthropicReply('\\begin{tabular}{cc}\\end{tabular}');
+  await g('convertText()');
+  assert.match(lastPrompt(), /Convert the following Markdown into LaTeX/);
+
+  // User pins the target; typing more text doesn't change it.
+  vm.runInContext("convertTarget = 'markdown'; convertTargetPinned = true;", sandbox);
+  els.convertInput.value = '| a | b |\n|---|---|';
+  g('onConvertInputChanged()');
+  assert.strictEqual(els.convertTo.value, 'markdown');
+  assert.match(els.convertDetect.textContent, /cleaned up as Markdown/);
+  vm.runInContext("convertTargetPinned = false;", sandbox);
+});
+
+test('HTML output: table and formula conversions use the HTML prompts', async () => {
+  const st = freshUI();
+  g('setOutputFormat')('html', { save: false });
+  assert.strictEqual(els.convertTable.textContent, 'Convert Table → HTML');
+  assert.strictEqual(els.convertFormula.textContent, 'Convert Formula → HTML');
+  calls.length = 0; nextResp = anthropicReply('```html\n<table><tr><td>1</td></tr></table>\n```');
+  await g('convertTable()');
+  assert.match(lastPrompt(), /Convert this table image into an HTML table/);
+  assert.strictEqual(els.outputCode.textContent, '<table><tr><td>1</td></tr></table>', 'html fences stripped');
+  assert.strictEqual(els.outputLabel.textContent, 'HTML Output');
+  assert.strictEqual(st.table.format, 'html');
+  assert.strictEqual(store.saved_requests[0].format, 'html');
+
+  els.mathInput.value = 'x squared';
+  nextResp = anthropicReply('<math display="block"><msup><mi>x</mi><mn>2</mn></msup></math>');
+  await g('convertFormula()');
+  assert.match(lastPrompt(), /into clean HTML with MathML/);
+  assert.strictEqual(st.formula.format, 'html');
+});
+
+test('Convert tab: HTML is detected and defaults to LaTeX; "From" overrides detection', async () => {
+  freshUI();
+  g('__setTab')('convert');
+  els.convertInput.value = '<table><tr><th>a</th></tr><tr><td>1</td></tr></table>';
+  g('onConvertInputChanged()');
+  assert.match(els.convertDetect.textContent, /Detected HTML/);
+  assert.strictEqual(els.convertTo.value, 'latex');
+  calls.length = 0; nextResp = anthropicReply('\\begin{tabular}{c}\\end{tabular}');
+  await g('convertText()');
+  assert.match(lastPrompt(), /Convert the following HTML into LaTeX/);
+  assert.strictEqual(store.saved_requests[0].summary, 'HTML → LaTeX');
+
+  // Text that can't be detected: the user says it's Markdown and wants HTML.
+  els.convertInput.value = 'E = mc^2 is famous';
+  vm.runInContext("convertSource = 'markdown'; convertTarget = 'html'; convertTargetPinned = true;", sandbox);
+  g('onConvertInputChanged()');
+  assert.strictEqual(els.convertFrom.value, 'markdown');
+  assert.strictEqual(els.convertTo.value, 'html');
+  await g('convertText()');
+  assert.match(lastPrompt(), /Convert the following Markdown into HTML/);
+  assert.match(lastPrompt(), /<h2>\/<h3>/);
+});
+
+test('Convert tab: undetectable text says so', () => {
+  freshUI();
+  els.convertInput.value = 'just words';
+  g('onConvertInputChanged()');
+  assert.match(els.convertDetect.textContent, /Couldn't tell the format; treating it as LaTeX/);
+});
+
+test('output format choice is saved and restored', async () => {
+  freshUI();
+  g('setOutputFormat')('markdown');
+  assert.strictEqual(store.saved_outputFormat, 'markdown');
+  g('setOutputFormat')('latex', { save: false });
+  await g('restorePersistedInputs()');
+  assert.strictEqual(g('outputFormat'), 'markdown');
+  g('setOutputFormat')('bogus');
+  assert.strictEqual(g('outputFormat'), 'markdown', 'invalid format ignored');
+  g('setOutputFormat')('latex');
+});
+
+test('only one follow-up runs at a time', async () => {
+  const st = freshUI();
+  g('__setTab')('table');
+  nextResp = anthropicReply('LATEX');
+  await g('convertTable()');
+  let release;
+  nextResp = () => ({ status: 200, body: { content: [{ type: 'text', text: 'MD' }] } });
+  const origFetch = sandbox.fetch;
+  sandbox.fetch = (url, init) => new Promise(r => { release = () => r(origFetch(url, init)); });
+  const first = g('switchOutputFormat')('markdown');
+  await new Promise(r => setTimeout(r, 0));
+  els.chatInput.value = 'make it bold';
+  await g('sendChatMessage()');
+  assert.match(els.status.textContent, /wait for the current reply/);
+  assert.strictEqual(els.chatInput.value, 'make it bold', 'text returned for retry');
+  release(); await first;
+  sandbox.fetch = origFetch;
+  assert.strictEqual(st.table.history.length, 4);
+  assert.strictEqual(st.table.format, 'markdown');
+});
+
+// ── Math operators (≤ ≥ ≠) ───────────────────────────────────────────────────
+test('prompts tell every format to turn <=, >=, != into real symbols', () => {
+  const html = g('tablePrompt')('html');
+  assert.match(html, /<math><mo>≤<\/mo><mn>305<\/mn><\/math>/);
+  assert.match(html, /<mo stretchy="false">\(<\/mo><mn>305<\/mn>/);
+  assert.match(html, /NEVER write <=, >=/);
+  assert.match(html, /exactly the cells LaTeX would wrap in \$ \$/);
+  assert(!/Simple symbols and ranges can be plain text/.test(html), 'old loose rule removed');
+  assert.match(g('tablePrompt')('markdown'), /<= → \\leq/);
+  assert.match(g('tablePrompt')('latex'), /write <= as \\leq/);
+  assert.match(g('formulaTextPrompt')('html', 'x'), /never <=, >=/);
+  assert.match(g('formulaTextPrompt')('markdown', 'x'), /Write <= as \\leq/);
+  assert.match(g('formulaTextPrompt')('latex', 'x'), /Write <= as \\leq/);
+});
+
+test('fixMathOperators: HTML text and MathML', () => {
+  const F = s => g('fixMathOperators')(s, 'html');
+  assert.strictEqual(F('<td>&lt;= 305</td><td>&gt;= 7</td>'), '<td>≤ 305</td><td>≥ 7</td>');
+  assert.strictEqual(F('<td><= 1830</td><td>a >= b</td><td>x != y</td>'), '<td>≤ 1830</td><td>a ≥ b</td><td>x ≠ y</td>');
+  assert.strictEqual(F('<math><mo>&lt;=</mo><mn>305</mn></math>'), '<math><mo>≤</mo><mn>305</mn></math>');
+  // A tag followed by text starting with "=" is left alone; attributes are untouched.
+  assert.strictEqual(F('<td>=5</td><td style="a!=b">>= 9</td>'), '<td>=5</td><td style="a!=b">≥ 9</td>');
+  assert.strictEqual(F('<td>&gt; 1969</td><td>(305, 817]</td>'), '<td>&gt; 1969</td><td>(305, 817]</td>');
+});
+
+test('fixMathOperators: Markdown and LaTeX, inside math only', () => {
+  const F = (s, f) => g('fixMathOperators')(s, f);
+  assert.strictEqual(F('| Sedentary | $<= 305$ | $(305, 817]$ |', 'markdown'), '| Sedentary | $\\leq 305$ | $(305, 817]$ |');
+  assert.strictEqual(F('$$\nx >= 0, y != 1\n$$', 'markdown'), '$$\nx \\geq 0, y \\neq 1\n$$');
+  assert.strictEqual(F('Sedentary & $<=305$ & $\\leq 1830$ \\\\', 'latex'), 'Sedentary & $\\leq 305$ & $\\leq 1830$ \\\\');
+  assert.strictEqual(F('plain <= text outside math', 'markdown'), 'plain <= text outside math');
+  assert.strictEqual(F('$a <= b$', 'markdown'), '$a \\leq b$');
+});
+
+test('conversions apply the operator fix to the model output', async () => {
+  freshUI();
+  g('setOutputFormat')('html', { save: false });
+  nextResp = anthropicReply('<table><tr><td>Sedentary</td><td>&lt;= 305</td></tr></table>');
+  await g('convertTable()');
+  assert.strictEqual(els.outputCode.textContent, '<table><tr><td>Sedentary</td><td>≤ 305</td></tr></table>');
+  assert.strictEqual(store.saved_requests[0].latex, els.outputCode.textContent);
+
+  // Follow-ups (⇄ switch) are fixed too, in the new format.
+  nextResp = anthropicReply('| Sedentary | $<= 305$ |\n|---|---|');
+  await g('switchOutputFormat')('markdown');
+  assert.strictEqual(els.outputCode.textContent, '| Sedentary | $\\leq 305$ |\n|---|---|');
+});
+
+// ── Preview (rendered output) ────────────────────────────────────────────────
+const USER_TABLE = String.raw`\begin{table}[h!]
+\centering
+% Add \usepackage[dvipsnames]{xcolor} to the preamble
+\begin{tabular}{|r|c|c|}
+\hline
+ & \textbf{5sec} & \textbf{30sec} \\
+\hline
+\textbf{Sedentary} & $\leq 305$ & $\leq 1830$ \\
+\hline
+\cellcolor{yellow}\textbf{Moderately Active} & $(817, 1969]$ & \textcolor{ForestGreen}{$(4902, 11814]$} \\
+\hline
+\textbf{Vigorously Active} & $> 1969$ & \textcolor[HTML]{FF0000}{$> 11814$} \\
+\hline
+\end{tabular}
+\caption{Activity Level Thresholds by Time Window}
+\end{table}`;
+const P = (c, f) => g('renderPreviewBody')(c, f);
+
+test('preview: LaTeX table renders as an HTML table with MathML and styles', () => {
+  const h = P(USER_TABLE, 'latex');
+  assert.strictEqual((h.match(/<table/g) || []).length, 1);
+  assert.strictEqual((h.match(/<tr/g) || []).length, 4);
+  assert.match(h, /<caption>Activity Level Thresholds by Time Window<\/caption>/);
+  assert.match(h, /<strong>Sedentary<\/strong>/);
+  assert.match(h, /<math[^>]*>[\s\S]*?<mo>≤<\/mo>[\s\S]*?<mn>305<\/mn>/);
+  assert.match(h, /background:#ffff00/, 'cellcolor');
+  assert.match(h, /color:#228b22/, 'dvipsnames ForestGreen');
+  assert.match(h, /color:#FF0000/, '[HTML] color');
+  assert.match(h, /text-align:right/, 'column spec r');
+  assert.match(h, /border-left:1px solid/); assert.match(h, /border-top:1px solid/); assert.match(h, /border-bottom:1px solid/);
+  const text = h.replace(/<math[\s\S]*?<\/math>/g, '').replace(/<[^>]+>/g, '');
+  assert(!/\\[a-zA-Z]/.test(text), 'no raw LaTeX commands left: ' + text.match(/\\[a-zA-Z]+/g));
+  assert(!/preamble/.test(text), 'comments removed');
+});
+
+test('preview: \\multicolumn and \\multirow become colspan/rowspan', () => {
+  const h = P(String.raw`\begin{tabular}{|c|c|c|c|}\hline
+\multicolumn{2}{|c|}{\multirow{2}{*}{merged}} & a & b \\ \cline{3-4}
+\multicolumn{2}{|c|}{} & c & d \\ \hline
+x & \multicolumn{3}{r|}{wide} \\ \hline
+\end{tabular}`, 'latex');
+  assert.match(h, /<td colspan="2" rowspan="2"[^>]*>merged<\/td><td[^>]*>a<\/td><td[^>]*>b<\/td>/);
+  assert.match(h, /<tr><td[^>]*>c<\/td><td[^>]*>d<\/td><\/tr>/, 'placeholder under multirow is skipped');
+  assert.match(h, /<td[^>]*>x<\/td><td colspan="3" style="text-align:right/);
+});
+
+test('preview: LaTeX equations, align, sections and lists', () => {
+  const h = P(String.raw`\section{Results}
+Energy is $E = mc^2$ and \emph{important}.
+
+\begin{align}
+f(x) &= x^2 \label{eq:1} \\
+     &= \frac{a}{b} \nonumber
+\end{align}
+\begin{itemize}\item one \item two\end{itemize}`, 'latex');
+  assert.match(h, /<h2>Results<\/h2>/);
+  assert.match(h, /<p>Energy is <span class="katex"><math/);
+  assert.match(h, /<em>important<\/em>/);
+  assert.match(h, /<div class="math-display">[\s\S]*display="block"[\s\S]*<mfrac>/);
+  assert(!/eq:1/.test(h.replace(/<annotation[\s\S]*?<\/annotation>/g, '')), '\\label removed');
+  assert.match(h, /<ul><li>\s*<p>one<\/p>\s*<\/li><li>\s*<p>two<\/p>\s*<\/li><\/ul>|<ul><li>[\s\S]*one[\s\S]*<\/li><li>[\s\S]*two[\s\S]*<\/li><\/ul>/);
+});
+
+test('preview: Markdown tables and math (incl. | inside math, code spans, money)', () => {
+  const h = P('**Table 1**\n\n| | 5sec |\n|:---|:---:|\n| **Sedentary** | $\\leq 305$ |\n| Abs | $|x| \\leq 2$ |\n\nCode `$x$` and prices $5 and $10.\n\n$$\\sum_{k=1}^n k$$', 'markdown');
+  assert.match(h, /<table>/);
+  assert.strictEqual((h.match(/<tr>/g) || []).length, 3, 'pipes inside math did not split cells');
+  assert.match(h, /<td align="center"><span class="katex"><math[\s\S]*?<mo>≤<\/mo>/);
+  assert.match(h, /<code>\$x\$<\/code>/);
+  assert.match(h, /prices \$5 and \$10/);
+  assert.match(h, /<div class="math-display">[\s\S]*<munderover>|<div class="math-display">[\s\S]*<msubsup>/);
+});
+
+test('preview: HTML is passed through; bad input never throws', () => {
+  const html = '<table><tr><td><math><mo>≤</mo><mn>305</mn></math></td></tr></table>';
+  assert.strictEqual(P(html, 'html'), html);
+  for (const [c, f] of [['\\begin{tabular}{', 'latex'], ['$\\frac{$', 'markdown'], ['\\begin{equation} \\badcommand{ \\end{equation}', 'latex'], ['', 'latex'], ['', 'markdown']]) {
+    assert.doesNotThrow(() => P(c, f), `${f}: ${c}`);
+  }
+  assert.match(P('$\\frac{a}{$', 'latex'), /katex-error|tex-error|<math|\$/);
+});
+
+test('preview document is locked down (CSP: no scripts, network or remote images)', () => {
+  const doc = g('buildPreviewDocument')('<img src="https://evil.example/x.png"><script>alert(1)</script><a href="https://x">x</a>', 'html');
+  assert.match(doc, /<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:">/);
+  assert.match(doc, /<base target="_blank">/);
+  assert.match(doc, /<body class="fmt-html">/);
+  const html = fs.readFileSync(path.join(EXT, 'popup.html'), 'utf8');
+  assert.match(html, /<iframe class="output-preview" id="outputPreview" sandbox="" /, 'iframe fully sandboxed');
+  const at = f => html.indexOf(`<script src="${f}">`);
+  assert(at('vendor/katex.min.js') >= 0 && at('vendor/katex.min.js') < at('preview.js') && at('vendor/marked.umd.js') < at('preview.js') && at('preview.js') < at('popup.js'), 'script order');
+});
+
+test('Code / Preview switch renders the shown output in its format and is remembered', async () => {
+  freshUI();
+  for (const id of ['outputPreview', 'viewSwitch']) els[id] = fakeEl(id);
+  g('setOutputFormat')('markdown', { save: false });
+  nextResp = anthropicReply('| a | b |\n|---|---|\n| $\\leq 1$ | 2 |');
+  await g('convertTable()');
+  assert.strictEqual(els.outputPreview.srcdoc, undefined, 'not rendered while in code view');
+  g('setOutputView')('preview');
+  assert.strictEqual(els.outputCode.hidden, true);
+  assert.strictEqual(els.outputPreview.hidden, false);
+  assert.match(els.outputPreview.srcdoc, /<body class="fmt-markdown"><table>/);
+  assert.match(els.outputPreview.srcdoc, /<mo>≤<\/mo>/);
+  assert.strictEqual(sandbox.localStorage.getItem('outputView'), 'preview');
+
+  // New output while previewing re-renders in the new format.
+  nextResp = anthropicReply('<table><tr><td>H</td></tr></table>');
+  await g('switchOutputFormat')('html');
+  assert.match(els.outputPreview.srcdoc, /<body class="fmt-html"><table><tr><td>H<\/td>/);
+
+  g('setOutputView')('code');
+  assert.strictEqual(els.outputCode.hidden, false);
+  assert.strictEqual(els.outputPreview.hidden, true);
+  assert.strictEqual(g('loadOutputView')(), 'code');
+});
+
+// ── Popup size ───────────────────────────────────────────────────────────────
+test('clampPopupSize keeps the popup within Chrome limits', () => {
+  const C = (w, h) => ({ ...g('clampPopupSize')(w, h) });
+  assert.deepStrictEqual(C(500, 500), { w: 500, h: 500 });
+  assert.deepStrictEqual(C(100, 100), { w: 340, h: 420 });
+  assert.deepStrictEqual(C(5000, 5000), { w: 800, h: 600 });
+  assert.deepStrictEqual(C(NaN, undefined), { w: 440, h: 580 });
+  assert.deepStrictEqual(C(500.6, 450.2), { w: 501, h: 450 });
+});
+
+test('applyPopupSize sets the CSS size and switches to two columns when wide', () => {
+  g('applyPopupSize')({ w: 700, h: 560 });
+  assert.strictEqual(document.documentElement.style['--popup-w'], '700px');
+  assert.strictEqual(document.documentElement.style['--popup-h'], '560px');
+  assert(document.body.classList.contains('wide'));
+  g('applyPopupSize')({ w: 639, h: 560 });
+  assert(!document.body.classList.contains('wide'));
+  g('applyPopupSize')({ w: 640, h: 560 });
+  assert(document.body.classList.contains('wide'));
+  g('applyPopupSize')({ w: 440, h: 580 });
+});
+
+test('dragging the grips resizes and remembers the size', () => {
+  for (const id of ['resizeGripLeft', 'resizeGripRight', 'sizeBadge']) els[id] = fakeEl(id);
+  g('applyPopupSize')({ w: 440, h: 500 });
+  g('initPopupResize()');
+  const right = els.resizeGripRight, left = els.resizeGripLeft;
+
+  right.fire('pointerdown', { button: 0, screenX: 1000, screenY: 300, pointerId: 1 });
+  right.fire('pointermove', { screenX: 1120, screenY: 360 });
+  assert.deepStrictEqual({ ...g('popupSize') }, { w: 560, h: 560 });
+  assert.strictEqual(els.sizeBadge.hidden, false);
+  assert.strictEqual(els.sizeBadge.textContent, '560 × 560');
+  right.fire('pointerup');
+  assert.strictEqual(els.sizeBadge.hidden, true);
+  assert.deepStrictEqual(JSON.parse(sandbox.localStorage.getItem('popupSize')), { w: 560, h: 560 });
+
+  // Left grip: dragging left widens.
+  left.fire('pointerdown', { button: 0, screenX: 500, screenY: 300 });
+  left.fire('pointermove', { screenX: 400, screenY: 300 });
+  left.fire('pointerup');
+  assert.strictEqual(g('popupSize').w, 660);
+  assert(document.body.classList.contains('wide'));
+
+  // Past the limits it stops at Chrome's maximum.
+  right.fire('pointerdown', { button: 0, screenX: 0, screenY: 0 });
+  right.fire('pointermove', { screenX: 2000, screenY: 2000 });
+  right.fire('pointerup');
+  assert.deepStrictEqual({ ...g('popupSize') }, { w: 800, h: 600 });
+
+  // Moving without pressing does nothing; right-click doesn't start a drag.
+  right.fire('pointermove', { screenX: 0, screenY: 0 });
+  right.fire('pointerdown', { button: 2, screenX: 0, screenY: 0 });
+  right.fire('pointermove', { screenX: -500, screenY: -500 });
+  assert.deepStrictEqual({ ...g('popupSize') }, { w: 800, h: 600 });
+
+  // Double-click resets.
+  right.fire('dblclick');
+  assert.deepStrictEqual({ ...g('popupSize') }, { w: 440, h: 580 });
+  assert.deepStrictEqual(JSON.parse(sandbox.localStorage.getItem('popupSize')), { w: 440, h: 580 });
+});
+
+test('grips can be adjusted with the keyboard', () => {
+  for (const id of ['resizeGripLeft', 'resizeGripRight', 'sizeBadge']) els[id] = fakeEl(id);
+  g('applyPopupSize')({ w: 440, h: 500 });
+  g('initPopupResize()');
+  els.resizeGripRight.fire('keydown', { key: 'ArrowRight' });
+  els.resizeGripRight.fire('keydown', { key: 'ArrowDown' });
+  assert.deepStrictEqual({ ...g('popupSize') }, { w: 460, h: 520 });
+  els.resizeGripLeft.fire('keydown', { key: 'ArrowLeft' });
+  assert.strictEqual(g('popupSize').w, 480, 'left grip: ArrowLeft widens');
+  els.resizeGripRight.fire('keydown', { key: 'Home' });
+  assert.deepStrictEqual({ ...g('popupSize') }, { w: 440, h: 580 });
+});
+
+test('saved size is read back, and bad or missing data falls back to the default', () => {
+  sandbox.localStorage.setItem('popupSize', JSON.stringify({ w: 720, h: 590 }));
+  assert.deepStrictEqual({ ...g('loadPopupSize')() }, { w: 720, h: 590 });
+  sandbox.localStorage.setItem('popupSize', 'not json');
+  assert.deepStrictEqual({ ...g('loadPopupSize')() }, { w: 440, h: 580 });
+  sandbox.localStorage.removeItem('popupSize');
+  assert.deepStrictEqual({ ...g('loadPopupSize')() }, { w: 440, h: 580 });
+});
+
+test('popup.html has the grips, columns and size-driven CSS', () => {
+  const html = fs.readFileSync(path.join(EXT, 'popup.html'), 'utf8');
+  for (const id of ['resizeGripLeft', 'resizeGripRight', 'sizeBadge']) assert(html.includes(`id="${id}"`), id);
+  assert(html.includes('class="col col-input"') && html.includes('class="col col-output"'));
+  assert(/body\.wide \.content \{[^}]*grid-template-columns/.test(html));
+  assert(/height: var\(--popup-h\)/.test(html));
+  assert(!/resize: both/.test(html), 'native body resize removed');
 });
 
 // ── Manifest ─────────────────────────────────────────────────────────────────
