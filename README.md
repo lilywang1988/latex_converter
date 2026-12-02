@@ -1,9 +1,28 @@
-# Latex Converter
+# LaTeX+ Converter
 
 Contact: lilywangcontact25@gmail.com
 
 ## Objective
 Provide a tool to conveniently convert between images of formulas and tables to latex, which is commonly used in technical writing. 
+
+## LaTeX, Markdown or HTML output
+- **Output switch (LaTeX | Markdown | HTML)** under the tabs sets the format for table and formula conversions.
+  - **Markdown** uses GitHub-style pipe tables and `$…$` / `$$…$$` math, which render on GitHub, Jupyter, Obsidian and Typora.
+  - **HTML** is a self-contained fragment: `<table>` with `colspan`/`rowspan` for merged cells and inline styles for alignment, borders and colors; math is MathML, which Chrome, Firefox and Safari render natively (no MathJax needed).
+- **⇄ buttons** on the output convert the current result to either of the other formats; you can keep refining it in the chat afterwards.
+- **⇄ Convert tab**: paste LaTeX, Markdown or HTML (a table, formulas or a document snippet) and convert it. The source format is detected automatically; choose **From** / **To** to override.
+
+**Preview.** Switch the output between **Code** and **Preview** to see the rendered result:
+- LaTeX tables (`tabular` with `\hline`, `|` borders, `\multicolumn`, `\multirow`, colors, captions), equation/align blocks, sections and lists are rendered by a built-in converter. It covers what this extension produces; it is not a full LaTeX engine.
+- Markdown is rendered GitHub-style with [marked](https://marked.js.org); math in all formats is rendered with [KaTeX](https://katex.org) as MathML.
+- HTML is shown as-is.
+
+The preview runs in a fully sandboxed frame (no scripts, network requests, forms or popups), so rendered output can't do anything in the extension. Both libraries are bundled in `latex-extension/vendor/` (MIT licensed) because Chrome extensions can't load remote code.
+
+Markdown has no merged cells, colors or border lines, so those are simplified when converting a table to Markdown. HTML is only ever rendered inside the sandboxed preview.
+
+## Resizing the popup
+Drag either bottom corner of the popup to resize it, from 340 × 420 up to Chrome's limit of 800 × 600 (double-click a corner to reset; arrow keys work when a corner is focused). The size is remembered. At 640 px wide and above, the popup switches to two columns, inputs on the left and output, chat and history on the right, and the output and chat areas grow with the popup's height.
 
 ## Support APIs
 We try to support as many possible API options as possible. 

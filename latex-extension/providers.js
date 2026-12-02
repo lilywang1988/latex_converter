@@ -136,7 +136,7 @@ const PROVIDERS = [
       { id: 'openai/gpt-5.4-mini',        label: 'GPT-5.4 mini',                 vision: true },
       { id: 'anthropic/claude-sonnet-5.5', label: 'Claude Sonnet 5.5',           vision: true }
     ],
-    extraHeaders: { 'X-Title': 'LaTeX Converter' },
+    extraHeaders: { 'X-Title': 'LaTeX+ Converter' },
     keyPrefixes: ['sk-or-'], keyHint: 'sk-or-v1-…',
     keyUrl: 'https://openrouter.ai/keys',
     maxTokens: 8192, supported: true

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "LaTeX Converter — Table & Formula",
+  "name": "LaTeX+ Converter",
   "version": "1.2.0",
-  "description": "Convert table and formula images to LaTeX with AI: Claude, GPT, Gemini, Mistral, Grok, DeepSeek, OpenRouter and more.",
+  "description": "Convert table and formula images to LaTeX, Markdown or HTML with AI (Claude, GPT, Gemini, Mistral, Grok, DeepSeek & more).",
   "permissions": [
     "storage",
     "clipboardWrite"
