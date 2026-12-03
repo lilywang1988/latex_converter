@@ -516,6 +516,44 @@ function buildPreviewDocument(content, format) {
 <body class="fmt-${escapeHtml(format)}">${body}</body></html>`;
 }
 
+// Shadow-DOM version: the same CSS, scoped to a wrapper div instead of <body>.
+const PREVIEW_SHADOW_CSS = PREVIEW_CSS
+  .replace(':root { color-scheme: light; }', ':host { color-scheme: light; display: block; }')
+  .replace('body {', '.preview-root {')
+  .replace(/\.fmt-markdown /g, '.preview-root.fmt-markdown ');
+
+const DROP_TAGS = 'script,style,link,meta,base,iframe,frame,frameset,object,embed,applet,form,input,button,textarea,select,video,audio,source,track,svg,canvas,template,title,noscript';
+
+// Strip anything active or network-reaching from rendered HTML. DOMParser
+// documents are inert, so nothing runs or loads while it is cleaned.
+function sanitizePreviewHtml(html) {
+  const d = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html');
+  d.body.querySelectorAll(DROP_TAGS).forEach(n => n.remove());
+  for (const el of d.body.querySelectorAll('*')) {
+    for (const a of [...el.attributes]) {
+      const name = a.name.toLowerCase(), v = a.value.trim().toLowerCase();
+      if (name.startsWith('on') || ['srcset', 'formaction', 'background', 'ping'].includes(name)) el.removeAttribute(a.name);
+      else if ((name === 'src' || name === 'poster') && !v.startsWith('data:image/')) el.removeAttribute(a.name);
+      else if ((name === 'href' || name === 'xlink:href') && !/^(https?:|mailto:|#)/.test(v)) el.removeAttribute(a.name);
+      else if (name === 'style' && /url\s*\(|expression\s*\(|@import/i.test(a.value)) el.removeAttribute(a.name);
+    }
+    if (el.tagName === 'A') { el.setAttribute('target', '_blank'); el.setAttribute('rel', 'noopener noreferrer'); }
+  }
+  return [...document.importNode(d.body, true).childNodes];
+}
+
+// Render into `host` (an element in the popup) through a shadow root, so the
+// preview's styles and the popup's styles don't leak into each other.
+function renderPreviewInto(host, content, format) {
+  const root = host.shadowRoot || host.attachShadow({ mode: 'open' });
+  const style = document.createElement('style');
+  style.textContent = PREVIEW_SHADOW_CSS;
+  const wrap = document.createElement('div');
+  wrap.className = `preview-root fmt-${format}`;
+  wrap.append(...sanitizePreviewHtml(renderPreviewBody(content, format)));
+  root.replaceChildren(style, wrap);
+}
+
 if (typeof module !== 'undefined') {
-  module.exports = { buildPreviewDocument, renderPreviewBody, latexToHtml, markdownToHtml, renderTabular, parseColSpec, cssColor };
+  module.exports = { renderPreviewInto, sanitizePreviewHtml, PREVIEW_SHADOW_CSS, buildPreviewDocument, renderPreviewBody, latexToHtml, markdownToHtml, renderTabular, parseColSpec, cssColor };
 }

@@ -79,7 +79,7 @@ const sandbox = {
 };
 vm.createContext(sandbox);
 // Vendored libraries + preview renderer, loaded the way popup.html loads them.
-for (const f of ['vendor/katex.min.js', 'vendor/marked.umd.js', 'preview.js']) {
+for (const f of ['vendor/katex.min.js', 'vendor/marked.umd.js', 'preview.js', 'guard.js']) {
   vm.runInContext(fs.readFileSync(path.join(EXT, f), 'utf8'), sandbox, { filename: f });
 }
 vm.runInContext(
@@ -148,8 +148,10 @@ test('every OpenAI-compatible provider gets the right request shape', async () =
     assert.strictEqual(b.model, p.model);
     if (p.id === 'openai') assert(b.max_completion_tokens && !b.max_tokens);
     else assert(b.max_tokens && !b.max_completion_tokens);
+    assert.strictEqual(b.messages[0].role, 'system', p.id + ': system prompt first');
+    assert.match(b.messages[0].content, /<output>/);
     if (p.vision) {
-      const iu = b.messages[0].content[0].image_url;
+      const iu = b.messages[1].content[0].image_url;
       if (p.imageUrlAsString) assert.strictEqual(typeof iu, 'string');
       else assert(iu.url.startsWith('data:image/png'));
     }
@@ -249,10 +251,13 @@ function seedChat(historyItems, loadId) {
   g('__setTab')(item.tab);
   st[item.tab].history = [{ role: 'user', content: 'Previously converted: x' }, { role: 'assistant', content: item.latex }];
   st[item.tab].historyId = item.id;
+  st[item.tab].versions = []; st[item.tab].vi = -1;
   els.chatMessages = fakeEl('chatMessages');
   els.status = fakeEl('status');
   return st[item.tab];
 }
+// A small valid LaTeX table (replies must pass the checks in guard.js).
+const TAB = x => `\\begin{tabular}{c}\n${x} \\\\\n\\end{tabular}`;
 const ITEMS = () => [
   { id: 3, tab: 'table', latex: 'NEWEST', summary: 'a', time: '' },
   { id: 2, tab: 'table', latex: 'MIDDLE', summary: 'b', time: '' },
@@ -262,10 +267,10 @@ const ITEMS = () => [
 test('refining an older history item updates that item, not the newest (item 3)', async () => {
   seedChat(ITEMS(), 2);
   els.chatInput = fakeEl('chatInput'); els.chatInput.value = 'make it bold';
-  nextResp = okChat('REFINED');
+  nextResp = okChat(TAB('REFINED'));
   await g('sendChatMessage()');
   const byId = Object.fromEntries(store.saved_requests.map(i => [i.id, i.latex]));
-  assert.deepStrictEqual(byId, { 3: 'NEWEST', 2: 'REFINED', 1: 'OLDEST' });
+  assert.deepStrictEqual(byId, { 3: 'NEWEST', 2: TAB('REFINED'), 1: 'OLDEST' });
 });
 
 test('refining an entry that was pushed out of history changes nothing', async () => {
@@ -290,12 +295,12 @@ test('a failed follow-up is rolled back and its text restored (item 4)', async (
   assert.strictEqual(store.saved_requests[0].latex, 'NEWEST');
 
   // Retry succeeds and history has exactly one copy of the message.
-  calls.length = 0; nextResp = okChat('WITH CAPTION');
+  calls.length = 0; nextResp = okChat(TAB('WITH CAPTION'));
   await g('sendChatMessage()');
   const sent = JSON.parse(calls[0].init.body).messages;
-  assert.strictEqual(sent.filter(m => m.content === 'add a caption').length, 1);
+  assert.strictEqual(sent.filter(m => typeof m.content === 'string' && m.content.includes('<request>\nadd a caption\n</request>')).length, 1);
   assert.strictEqual(st.history.length, 4);
-  assert.strictEqual(store.saved_requests[0].latex, 'WITH CAPTION');
+  assert.strictEqual(store.saved_requests[0].latex, TAB('WITH CAPTION'));
 });
 
 // ── Default models & vision per model ────────────────────────────────────────
@@ -338,8 +343,8 @@ test('DeepSeek uses deepseek-flash and sends images as image_url objects', async
   const b = JSON.parse(calls[0].init.body);
   assert.strictEqual(calls[0].url, 'https://api.deepseek.com/chat/completions');
   assert.strictEqual(b.model, 'deepseek-flash');
-  assert.strictEqual(b.messages[0].content[0].type, 'image_url');
-  assert(b.messages[0].content[0].image_url.url.startsWith('data:image/png;base64,'));
+  assert.strictEqual(b.messages[1].content[0].type, 'image_url');
+  assert(b.messages[1].content[0].image_url.url.startsWith('data:image/png;base64,'));
 });
 
 test('Groq/AI21 keys: detected, refused on save with a reason, old saved keys kept and explained', async () => {
@@ -531,7 +536,7 @@ function freshUI() {
     'historyList', 'historyEmpty']) els[id] = fakeEl(id);
   store = { apiKeys: [ANTHROPIC_KEY], activeKeyId: 'k1', saved_requests: [] };
   const st = g('__state');
-  for (const tab of ['table', 'formula', 'convert']) { st[tab].history = []; st[tab].historyId = null; }
+  for (const tab of ['table', 'formula', 'convert']) { st[tab].history = []; st[tab].historyId = null; st[tab].versions = []; st[tab].vi = -1; }
   st.table.base64 = 'AAAA'; st.formula.base64 = null;
   g('setOutputFormat')('latex', { save: false });
   vm.runInContext("convertSource = 'auto'; convertTarget = 'markdown'; convertTargetPinned = false;", sandbox);
@@ -626,13 +631,13 @@ test('⇄ switch converts the current output to the other format, keeping the co
 test('a failed ⇄ switch leaves the output and format unchanged', async () => {
   const st = freshUI();
   g('__setTab')('table');
-  nextResp = anthropicReply('LATEX');
+  nextResp = anthropicReply(TAB('LATEX'));
   await g('convertTable()');
   nextResp = { status: 500, body: { error: { message: 'boom' } } };
   await g('switchOutputFormat')('html');
   assert.strictEqual(st.table.format, 'latex');
   assert.strictEqual(st.table.history.length, 2);
-  assert.strictEqual(els.outputCode.textContent, 'LATEX');
+  assert.strictEqual(els.outputCode.textContent, TAB('LATEX'));
   assert.match(els.status.textContent, /boom/);
   assert.deepStrictEqual(swapLabels(), ['⇄ Markdown', '⇄ HTML']);
   assert(els.swapGroup.children.every(b => !b.disabled), 'swap buttons re-enabled');
@@ -740,10 +745,10 @@ test('output format choice is saved and restored', async () => {
 test('only one follow-up runs at a time', async () => {
   const st = freshUI();
   g('__setTab')('table');
-  nextResp = anthropicReply('LATEX');
+  nextResp = anthropicReply(TAB('LATEX'));
   await g('convertTable()');
   let release;
-  nextResp = () => ({ status: 200, body: { content: [{ type: 'text', text: 'MD' }] } });
+  nextResp = () => ({ status: 200, body: { content: [{ type: 'text', text: '| LATEX |\n|---|' }] } });
   const origFetch = sandbox.fetch;
   sandbox.fetch = (url, init) => new Promise(r => { release = () => r(origFetch(url, init)); });
   const first = g('switchOutputFormat')('markdown');
@@ -756,6 +761,159 @@ test('only one follow-up runs at a time', async () => {
   sandbox.fetch = origFetch;
   assert.strictEqual(st.table.history.length, 4);
   assert.strictEqual(st.table.format, 'markdown');
+});
+
+// ── Follow-up guardrails: object only, checked, retried, undoable ───────────
+const T2 = String.raw`\begin{tabular}{rc}
+\toprule
+ & 5sec \\
+\midrule
+Sedentary & $\leq 305$ \\
+Vigorously Active & $> 1969$ \\
+\bottomrule
+\end{tabular}`;
+const T3 = T2.replace('\\bottomrule', 'New Row & -- \\\\\n\\bottomrule');
+const bodyOf = i => JSON.parse(calls[i].init.body);
+async function startTable(output = T2) {
+  const st = freshUI();
+  for (const id of ['undoBtn', 'redoBtn', 'outputBadge', 'status']) els[id] = fakeEl(id);
+  g('__setTab')('table');
+  nextResp = anthropicReply(output);
+  await g('convertTable()');
+  calls.length = 0;
+  return st;
+}
+const follow = async (text, ...replies) => {
+  let i = 0;
+  nextResp = () => anthropicReply(replies[Math.min(i++, replies.length - 1)]);
+  els.chatInput.value = text;
+  await g('sendChatMessage()');
+};
+const bubbles = () => els.chatMessages.children.map(c => c._html || '');
+
+test('every request carries the system prompt (Anthropic, Gemini, Gemma, Replicate)', async () => {
+  calls.length = 0; nextResp = anthropicReply('x');
+  await call('anthropic', '', [IMG]);
+  assert.match(bodyOf(0).system, /only the requested object/);
+  calls.length = 0; nextResp = { status: 200, body: { candidates: [{ content: { parts: [{ text: 'G' }] } }] } };
+  await call('gemini', 'gemini-x', [IMG]);
+  assert.match(bodyOf(0).systemInstruction.parts[0].text, /<output>/);
+  calls.length = 0;
+  await call('gemini', 'gemma-3-27b-it', [IMG]);
+  assert.strictEqual(bodyOf(0).systemInstruction, undefined, 'Gemma: no systemInstruction');
+  assert.match(bodyOf(0).contents[0].parts[0].text, /<output>/, 'Gemma: rules in the first turn');
+});
+
+test('first conversion asks for <output> tags and strips a chatty reply', async () => {
+  const st = await startTable(`Here's the table:\n\n\`\`\`latex\n${T2}\n\`\`\`\n\nLet me know!`);
+  assert.strictEqual(els.outputCode.textContent, T2);
+  assert.strictEqual(st.table.history[1].content, T2, 'history holds the clean object');
+  assert.deepStrictEqual([...st.table.versions.map(v => v.output)], [T2]);
+});
+
+test('the bug report: a chatty follow-up reply only puts the table in the output', async () => {
+  const st = await startTable();
+  await follow('add an additional row', `Here's the table with a new row added after "Vigorously Active." The row contains placeholder entries:\n\n\`\`\`latex\n${T3}\n\`\`\`\n\nIf you meant a different kind of row, tell me the label and the values.`);
+  assert.strictEqual(calls.length, 1, 'clean extraction needs no retry');
+  assert.strictEqual(els.outputCode.textContent, T3);
+  assert.strictEqual(st.table.history[3].content, T3);
+  // Sent wrapped, with the rules and the tag protocol.
+  const sent = lastPrompt();
+  assert.match(sent, /<request>\nadd an additional row\n<\/request>/);
+  assert.match(sent, /Change only what the request asks for/);
+  assert.match(sent, /inside <output><\/output>/);
+  // Chat bubble: summary + the model's note, not the code; Copy copies the table.
+  const b = bubbles();
+  assert.match(b[1], /Updated · \+1 row/);
+  assert.match(b[1], /placeholder entries/);
+  assert(!b[1].includes('\\begin{tabular}'), 'bubble does not repeat the code');
+  assert.match(els.outputBadge.textContent, /\+1 row/);
+  assert.strictEqual(st.table.versions.length, 2);
+});
+
+test('an unusable reply is retried once with what was wrong', async () => {
+  const st = await startTable();
+  await follow('add a row', 'Sure, I can add a row. Which values should it have?', `<output>\n${T3}\n</output>`);
+  assert.strictEqual(calls.length, 2);
+  const retry = bodyOf(1).messages;
+  assert.match(retry[retry.length - 1].content, /can't be used: .*Reply again/);
+  assert.strictEqual(retry[retry.length - 2].role, 'assistant', 'the bad reply is shown to the model');
+  assert.strictEqual(els.outputCode.textContent, T3);
+  assert.strictEqual(st.table.history.length, 4, 'the retry exchange is not kept in history');
+});
+
+test('when the retry also fails, the result is kept and nothing is saved', async () => {
+  const st = await startTable();
+  store.saved_requests[0].latex = T2;
+  await follow('add a row', 'Sure! What should the row contain?');
+  assert.strictEqual(calls.length, 2);
+  assert.strictEqual(els.outputCode.textContent, T2, 'output unchanged');
+  assert.strictEqual(st.table.history.length, 2, 'history unchanged');
+  assert.strictEqual(st.table.versions.length, 1);
+  assert.strictEqual(store.saved_requests[0].latex, T2);
+  assert.match(els.status.textContent, /couldn't be used.*kept/);
+  assert.match(bubbles()[1], /Not applied/);
+  assert.match(bubbles()[1], /What should the row contain/);
+});
+
+test('a question is answered in a note and the table is left alone', async () => {
+  const st = await startTable();
+  await follow('what does \\midrule do?', '<note>It draws the thinner rule between the header and the body.</note>');
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(els.outputCode.textContent, T2);
+  assert.match(bubbles()[1], /No change[\s\S]*thinner rule/);
+  assert.strictEqual(st.table.versions.length, 1, 'no new version');
+});
+
+test('content dropped without being asked is flagged (and kept undoable)', async () => {
+  const st = await startTable();
+  await follow('make the header bold', `<output>\n${T2.replace(/Sedentary.*\n/, '').replace('5sec', '\\textbf{5sec}')}\n</output>`);
+  assert.match(els.status.textContent, /sedentary, 305 from the previous version are missing.*undo/i);
+  assert.match(bubbles()[1], /Check this/);
+  assert.strictEqual(st.table.versions.length, 2);
+  // Asked-for removals are not flagged.
+  await follow('remove the Vigorously Active row', `<output>\n${T2.replace(/Sedentary.*\n/, '').replace(/Vigorously.*\n/, '')}\n</output>`);
+  assert.strictEqual(els.status.className, 'status', 'no warning shown');
+});
+
+test('Undo/Redo move through versions, and the next edit starts from the shown one', async () => {
+  const st = await startTable();
+  assert.strictEqual(els.undoBtn.disabled, true);
+  await follow('add a row', `<output>\n${T3}\n</output>`);
+  assert.strictEqual(els.undoBtn.disabled, false);
+  assert.strictEqual(els.redoBtn.disabled, true);
+
+  g('stepVersion')(-1);
+  assert.strictEqual(els.outputCode.textContent, T2);
+  assert.strictEqual(els.redoBtn.disabled, false);
+  assert.match(els.outputBadge.textContent, /Undone · version 1 of 2/);
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(store.saved_requests[0].latex, T2, 'saved entry follows Undo');
+  g('stepVersion')(+1);
+  assert.strictEqual(els.outputCode.textContent, T3);
+  g('stepVersion')(-1);
+
+  // Edit after Undo: the model is told which version to edit; the redo branch is dropped.
+  calls.length = 0;
+  await follow('add a caption', `<output>\n\\begin{table}\n\\caption{C}\n${T2}\n\\end{table}\n</output>`);
+  const sent = lastPrompt();
+  assert.match(sent, /went back to this version[\s\S]*<current>\n\\begin\{tabular\}[\s\S]*Sedentary[\s\S]*<\/current>/);
+  assert(!sent.split('<current>')[1].split('</current>')[0].includes('New Row'), 'current = the undone version');
+  assert.strictEqual(st.table.versions.length, 2, 'redo branch replaced');
+  assert.match(els.outputCode.textContent, /\\caption\{C\}/);
+  assert.strictEqual(els.redoBtn.disabled, true);
+});
+
+test('⇄ switch is a version too, and checked in the target format', async () => {
+  const st = await startTable();
+  nextResp = anthropicReply('Here is the HTML version:\n```html\n<table><tr><td>Sedentary</td><td>≤ 305</td></tr></table>\n```');
+  await g('switchOutputFormat')('html');
+  assert.strictEqual(els.outputCode.textContent, '<table><tr><td>Sedentary</td><td>≤ 305</td></tr></table>');
+  assert.strictEqual(st.table.format, 'html');
+  assert.deepStrictEqual([...st.table.versions.map(v => v.format)], ['latex', 'html']);
+  g('stepVersion')(-1);
+  assert.strictEqual(st.table.format, 'latex');
+  assert.strictEqual(els.outputCode.textContent, T2);
 });
 
 // ── Math operators (≤ ≥ ≠) ───────────────────────────────────────────────────
@@ -895,7 +1053,13 @@ test('preview document is locked down (CSP: no scripts, network or remote images
   assert.match(doc, /<base target="_blank">/);
   assert.match(doc, /<body class="fmt-html">/);
   const html = fs.readFileSync(path.join(EXT, 'popup.html'), 'utf8');
-  assert.match(html, /<iframe class="output-preview" id="outputPreview" sandbox="" /, 'iframe fully sandboxed');
+  assert.match(html, /<div class="output-preview" id="outputPreview"/, 'preview box (shadow DOM)');
+  // Shadow-DOM CSS is the page CSS scoped to the wrapper.
+  const css = g('PREVIEW_SHADOW_CSS');
+  assert.match(css, /:host \{ color-scheme: light; display: block; \}/);
+  assert.match(css, /\.preview-root \{ margin: 0;/);
+  assert.match(css, /\.preview-root\.fmt-markdown table th/);
+  assert.doesNotMatch(css, /\bbody \{/);
   const at = f => html.indexOf(`<script src="${f}">`);
   assert(at('vendor/katex.min.js') >= 0 && at('vendor/katex.min.js') < at('preview.js') && at('vendor/marked.umd.js') < at('preview.js') && at('preview.js') < at('popup.js'), 'script order');
 });
@@ -903,6 +1067,9 @@ test('preview document is locked down (CSP: no scripts, network or remote images
 test('Code / Preview switch renders the shown output in its format and is remembered', async () => {
   freshUI();
   for (const id of ['outputPreview', 'viewSwitch']) els[id] = fakeEl(id);
+  // No real DOM here: record what would be rendered into the shadow root.
+  const realRender = g('renderPreviewInto');
+  g('renderPreviewInto = (host, c, f) => { host.srcdoc = `<body class="fmt-${f}">` + renderPreviewBody(c, f); }');
   g('setOutputFormat')('markdown', { save: false });
   nextResp = anthropicReply('| a | b |\n|---|---|\n| $\\leq 1$ | 2 |');
   await g('convertTable()');
@@ -923,6 +1090,7 @@ test('Code / Preview switch renders the shown output in its format and is rememb
   assert.strictEqual(els.outputCode.hidden, false);
   assert.strictEqual(els.outputPreview.hidden, true);
   assert.strictEqual(g('loadOutputView')(), 'code');
+  sandbox.renderPreviewInto = realRender;
 });
 
 // ── Popup size ───────────────────────────────────────────────────────────────
@@ -987,6 +1155,90 @@ test('dragging the grips resizes and remembers the size', () => {
   assert.deepStrictEqual(JSON.parse(sandbox.localStorage.getItem('popupSize')), { w: 440, h: 580 });
 });
 
+test('⧉ opens the page in its own window, and refocuses it next time', async () => {
+  const created = [], updated = [];
+  let closed = 0, alive = new Set();
+  sandbox.chrome.runtime = { getURL: p => 'chrome-extension://id/' + p };
+  sandbox.chrome.windows = {
+    create: async o => { created.push(o); const id = 40 + created.length; alive.add(id); return { id }; },
+    update: async (id, o) => { if (!alive.has(id)) throw new Error('No window with id: ' + id); updated.push([id, o]); }
+  };
+  sandbox.window = { close: () => { closed++; } };
+  sandbox.localStorage.removeItem('ownWindow');
+
+  await g('openInWindow()');
+  assert.strictEqual(created.length, 1);
+  assert.deepStrictEqual({ ...created[0] }, { url: 'chrome-extension://id/popup.html?window', type: 'popup', focused: true, width: 1000, height: 760 });
+  assert.strictEqual(closed, 1, 'toolbar popup closes');
+
+  // Second click: focuses the existing window instead of opening another.
+  await g('openInWindow()');
+  assert.strictEqual(created.length, 1);
+  assert.deepStrictEqual(updated.map(([id, o]) => [id, { ...o }]), [[41, { focused: true }]]);
+
+  // Window was closed: opens a new one, at the remembered size.
+  alive.clear();
+  g('saveWindowInfo')({ w: 1300, h: 900 });
+  await g('openInWindow()');
+  assert.strictEqual(created.length, 2);
+  assert.strictEqual(created[1].width, 1300);
+  assert.strictEqual(created[1].height, 900);
+  assert.strictEqual(JSON.parse(sandbox.localStorage.getItem('ownWindow')).id, 42);
+  delete sandbox.window;
+});
+
+test('session snapshot carries images, results, chat and tab, storing each image once', () => {
+  freshUI();
+  for (const id of ['tablePreview', 'tablePreviewWrap', 'formulaPreview', 'formulaPreviewWrap', 'chatInput', 'convertFrom', 'convertTo']) els[id] = fakeEl(id);
+  const st = sandbox.__state;
+  const img = 'QUJD'.repeat(50);
+  st.table.base64 = img; st.table.mediaType = 'image/jpeg'; st.table.format = 'html';
+  st.table.history = [
+    { role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: img } }, { type: 'text', text: 'convert' }] },
+    { role: 'assistant', content: '<table><tr><td>A</td></tr></table>' },
+    { role: 'user', content: 'add caption', display: 'add caption' },
+    { role: 'assistant', content: '<table><caption>T</caption></table>' }
+  ];
+  els.chatInput.value = 'draft';
+  g("convertSource = 'markdown'; convertTarget = 'html'; convertTargetPinned = true;");
+  sandbox.__setTab('table');
+
+  const snap = JSON.parse(JSON.stringify(g('sessionSnapshot()')));
+  assert.strictEqual(JSON.stringify(snap).split(img).length - 1, 1, 'image stored once');
+  assert.strictEqual(snap.tabs.table.history[0].content[0].source.data, null);
+
+  // A fresh view applies it.
+  st.table.base64 = null; st.table.history = []; els.chatInput.value = '';
+  g("convertSource = 'auto'; convertTarget = 'markdown'; convertTargetPinned = false;");
+  els.tablePreviewWrap.classList.remove('visible');
+  assert.strictEqual(g('applySession')(snap), true);
+  const t = sandbox.__state.table;
+  assert.strictEqual(t.base64, img);
+  assert.strictEqual(t.history[0].content[0].source.data, img, 'image put back into the conversation');
+  assert.strictEqual(t.history.length, 4);
+  assert.strictEqual(els.tablePreview.src, 'data:image/jpeg;base64,' + img);
+  assert(els.tablePreviewWrap.classList.contains('visible'));
+  assert.strictEqual(els.outputCode.textContent, '<table><caption>T</caption></table>', 'latest result shown');
+  assert.strictEqual(els.chatInput.value, 'draft');
+  assert.deepStrictEqual([g('convertSource'), g('convertTarget'), g('convertTargetPinned')], ['markdown', 'html', true]);
+  assert.strictEqual(g('applySession')({ v: 99 }), false, 'unknown snapshot ignored');
+  st.table.base64 = null; st.table.history = [];
+});
+
+test('own-window mode sizes the layout from the window, beyond 800×600', () => {
+  sandbox.window = { innerWidth: 1400, innerHeight: 950 };
+  assert.deepStrictEqual({ ...g('applyWindowSize()') }, { w: 1400, h: 950 });
+  assert(document.body.classList.contains('wide'));
+  sandbox.window = { innerWidth: 200, innerHeight: 200 };
+  assert.deepStrictEqual({ ...g('applyWindowSize()') }, { w: 340, h: 420 }, 'same minimums as the popup');
+  delete sandbox.window;
+  g('applyPopupSize')({ w: 440, h: 580 });
+  assert.strictEqual(g('IS_WINDOW'), false, 'the toolbar popup is not in window mode');
+  const html = fs.readFileSync(path.join(EXT, 'popup.html'), 'utf8');
+  assert.match(html, /id="openWindowBtn"/);
+  assert.match(html, /html body\.windowed \{ width: 100vw; height: 100vh; max-width: none; max-height: none; \}/);
+});
+
 test('grips can be adjusted with the keyboard', () => {
   for (const id of ['resizeGripLeft', 'resizeGripRight', 'sizeBadge']) els[id] = fakeEl(id);
   g('applyPopupSize')({ w: 440, h: 500 });
@@ -1032,7 +1284,8 @@ test('manifest allows every supported provider origin', () => {
 (async () => {
   let failed = 0;
   for (const t of tests) {
-    try { await t.fn(); console.log('  ✓ ' + t.name); }
+    const t0 = Date.now();
+    try { await t.fn(); const ms = Date.now() - t0; console.log('  ✓ ' + t.name + (ms > 1000 ? `  (slow: ${ms} ms)` : '')); }
     catch (e) { failed++; console.log('  ✗ ' + t.name + '\n    ' + (e.stack || e).toString().split('\n').slice(0, 3).join('\n    ')); }
   }
   console.log(`\n${tests.length - failed}/${tests.length} passed`);

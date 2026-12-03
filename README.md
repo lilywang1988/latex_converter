@@ -17,12 +17,27 @@ Provide a tool to conveniently convert between images of formulas and tables to 
 - Markdown is rendered GitHub-style with [marked](https://marked.js.org); math in all formats is rendered with [KaTeX](https://katex.org) as MathML.
 - HTML is shown as-is.
 
-The preview runs in a fully sandboxed frame (no scripts, network requests, forms or popups), so rendered output can't do anything in the extension. Both libraries are bundled in `latex-extension/vendor/` (MIT licensed) because Chrome extensions can't load remote code.
+The preview is drawn inside the popup in an isolated shadow root. Before it is shown, scripts, embedded frames, forms, event handlers, remote images and non-web links are removed, and the extension's CSP blocks inline scripts as well, so rendered output can't do anything in the extension. Both libraries are bundled in `latex-extension/vendor/` (MIT licensed) because Chrome extensions can't load remote code.
 
-Markdown has no merged cells, colors or border lines, so those are simplified when converting a table to Markdown. HTML is only ever rendered inside the sandboxed preview.
+Markdown has no merged cells, colors or border lines, so those are simplified when converting a table to Markdown. HTML is only ever rendered inside the cleaned preview.
+
+## Refining with follow-ups
+Type a change in **Refine with follow-up** ("add a row", "make the header bold", "add a caption"). Guardrails keep the result to the table or formula only:
+- Every request carries a system prompt, and each follow-up is wrapped with "change only what was asked, return the complete object". Replies put the object in `<output>` and any remark in `<note>`. Remarks are shown in the chat, never in the output.
+- Replies that ignore this are cleaned up: the code block is taken, or sentences before and after the object are cut off.
+- Each reply is checked for its format: LaTeX environments balanced, an HTML `<table>`/`<math>` with no stray text, a Markdown table, no code fences, no chat text. A failed reply is retried once with what was wrong. If the retry fails too, your result is kept and the reply is shown in the chat as "Not applied".
+- Values and labels that disappear without being asked for are flagged in a warning.
+- A question ("what does `\midrule` do?") is answered in the chat and leaves the result unchanged.
+- **↶ / ↷** step through versions: the first result, each accepted revision and each ⇄ switch. The next follow-up edits the version on screen.
+
+The checks live in `latex-extension/guard.js`.
 
 ## Resizing the popup
-Drag either bottom corner of the popup to resize it, from 340 × 420 up to Chrome's limit of 800 × 600 (double-click a corner to reset; arrow keys work when a corner is focused). The size is remembered. At 640 px wide and above, the popup switches to two columns, inputs on the left and output, chat and history on the right, and the output and chat areas grow with the popup's height.
+Drag either bottom corner of the popup to resize it, from 340 × 420 up to Chrome's limit of 800 × 600 (double-click a corner to reset; arrow keys work when a corner is focused). The size is remembered. At 640 px wide and above, the popup switches to two columns, inputs on the left and output, chat and history on the right, and the boxes (output, preview, image, text boxes, chat, history) grow with the popup's height.
+
+**⧉ Open in its own window** (top right) opens the converter in a normal window that can be any size, beyond the popup's 800 × 600 limit. The window size is remembered, and clicking ⧉ again brings the window back to the front.
+
+**Your work carries over.** The current images, results, follow-up chat, tab and unsent text are kept in Chrome's session storage. They survive the popup closing and move to the window when you click ⧉. They are cleared when Chrome quits and are never synced.
 
 ## Support APIs
 We try to support as many possible API options as possible. 
@@ -55,4 +70,12 @@ Only providers with an image-capable model are supported, since converting image
 To add a provider, add an entry to `latex-extension/providers.js` and add its origin to `host_permissions` and the CSP `connect-src` in `manifest.json`.
 
 ## Tests
-Run `node tests/popup.test.js` (Node 18+, no dependencies). The tests use mocked storage and network calls, so no API keys are needed.
+Run `node tests/popup.test.js` and `node tests/guard.test.js` (Node 18+, no dependencies). The tests use mocked storage and network calls, so no API keys are needed. `guard.test.js` includes real-world chatty replies as regression cases.
+
+**Live follow-up evaluation** (optional, uses your API credits, ≈ 45 requests for a full run):
+
+```
+ANTHROPIC_API_KEY=… node tests/eval-followups.js [--provider anthropic] [--model …] [--formats latex,html] [--only add-row,question] [--repeat 3] [--judge] [--out results.json]
+```
+
+It runs about a dozen follow-ups through the extension's own code path, in each format, for a table and a formula. They include add/remove a row, a caption, bold, colour, a value change, a question, a vague request and injection attempts. It grades each reply: valid object, nothing dropped, the change made, a question leaving the object unchanged. `--judge` adds a model-graded "only the requested change" check. The summary shows the pass rate, how often the first reply was already clean, and how often the retry was needed, per format.
