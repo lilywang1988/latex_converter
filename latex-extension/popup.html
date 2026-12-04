@@ -257,6 +257,88 @@
       height: clamp(160px, calc(var(--popup-h) * 0.42), 440px);
     }
     .output-preview[hidden] { display: none; }
+
+    /* Sheet view (table results) */
+    .output-sheet {
+      display: flex; flex-direction: column; gap: 6px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface);
+      padding: 7px; height: clamp(200px, calc(var(--popup-h) * 0.5), 460px); min-height: 0;
+    }
+    .output-sheet[hidden] { display: none; }
+    body.wide .output-sheet { height: clamp(240px, calc(var(--popup-h) * 0.62), 520px); }
+    .output-section.flash .output-sheet { box-shadow: 0 0 0 2px rgba(74,222,128,0.55); }
+    .sheet-toolbar, .sheet-foot { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }
+    /* One tab per table when a result holds several (like worksheet tabs). */
+    .sheet-tabs { display: flex; flex-wrap: wrap; gap: 3px; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
+    .sheet-tabs[hidden] { display: none; }
+    .sheet .sheet-tabs button.on { background: rgba(124,106,247,0.22); border-color: rgba(124,106,247,0.6); color: var(--text); }
+    .sheet-foot { justify-content: space-between; }
+    .sheet-group { display: inline-flex; gap: 3px; }
+    .sheet button { background: var(--bg); border: 1px solid var(--border); border-radius: 5px; color: var(--text); font-size: 10.5px; padding: 2px 6px; cursor: pointer; }
+    .sheet button:hover:not(:disabled) { border-color: var(--accent); }
+    .sheet button.on { background: rgba(124,106,247,0.22); border-color: rgba(124,106,247,0.5); }
+    .sheet button:disabled { opacity: 0.35; cursor: default; }
+    .sheet-caption { display: flex; align-items: center; gap: 6px; font-size: 10px; color: var(--muted); }
+    .sheet-caption input { flex: 1; min-width: 0; background: var(--bg); border: 1px solid var(--border); border-radius: 5px; color: var(--text); font-size: 11px; padding: 3px 6px; outline: none; }
+    .sheet-caption input:focus { border-color: var(--accent); }
+    .sheet-hint { font-size: 10px; color: var(--muted); }
+    .sheet.is-editing .sheet-hint { color: #4ade80; }
+    /* Colour: ▾ buttons in the toolbar and the palette they open. */
+    .sheet button.sheet-cbtn { display: inline-flex; align-items: center; gap: 2px; padding: 1px 4px 1px 6px; }
+    .sheet-cstack { display: inline-flex; flex-direction: column; align-items: center; line-height: 1.15; }
+    .sheet-cbar { width: 12px; height: 3px; border-radius: 1px; box-shadow: 0 0 0 1px rgba(255,255,255,0.25); }
+    .sheet-caret { font-size: 8px; opacity: 0.7; }
+    .sheet-palette { position: fixed; z-index: 50; display: flex; flex-direction: column; gap: 6px; padding: 8px; background: var(--surface, #1b1d27); border: 1px solid var(--border); border-radius: 7px; box-shadow: 0 6px 20px rgba(0,0,0,0.45); width: 148px; }
+    .sheet-palette[hidden], .sheet-palette-more[hidden] { display: none; }
+    .sheet-palette-more { display: flex; flex-direction: column; gap: 6px; }
+    .sheet-palette-foot { display: flex; justify-content: space-between; gap: 4px; }
+    .sheet-swatches { display: grid; grid-template-columns: repeat(6, 18px); gap: 4px; justify-content: space-between; }
+    .sheet button.sheet-swatch { width: 18px; height: 18px; padding: 0; border-radius: 3px; border: 1px solid rgba(255,255,255,0.3); }
+    .sheet button.sheet-swatch:hover { border-color: #fff; transform: scale(1.12); }
+    .sheet button.sheet-swatch.on { box-shadow: 0 0 0 2px var(--accent); }
+    .sheet input.sheet-hex { width: 100%; height: 21px; background: var(--bg); border: 1px solid var(--border); border-radius: 5px; color: var(--text); font-size: 10.5px; padding: 2px 5px; outline: none; }
+    .sheet input.sheet-hex:focus { border-color: var(--accent); }
+    .sheet-label { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .sheet-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; background: #fff; border-radius: 5px; outline: none; }
+    .sheet-scroll:focus-visible { box-shadow: 0 0 0 2px rgba(124,106,247,0.5); }
+    .sheet-grid { border-collapse: separate; border-spacing: 0; font-size: 12px; color: #1f2328; min-width: 100%; }
+    .sheet-grid th, .sheet-grid td { border-right: 1px solid #e1e4e8; border-bottom: 1px solid #e1e4e8; padding: 3px 7px; white-space: nowrap; height: 22px; }
+    .sheet-canvas { position: relative; display: inline-block; min-width: 100%; vertical-align: top; }
+    .sheet-grid thead th { position: sticky; top: 0; z-index: 3; background: #f3f4f6; color: #57606a; font-weight: 600; font-size: 10px; text-align: center; cursor: pointer; user-select: none; }
+    .sheet-grid tbody th { position: sticky; left: 0; z-index: 2; background: #f3f4f6; color: #57606a; font-weight: 600; font-size: 10px; text-align: center; min-width: 26px; cursor: pointer; user-select: none; }
+    .sheet-grid th.sheet-corner { left: 0; z-index: 4; }
+    .sheet-grid th.on { background: #dde3ff; color: #2b3a8f; }
+    .sheet-grid th sup { font-size: 8px; margin-left: 1px; color: #7c6af7; }
+    .sheet-grid tr.hdr td { background: #f6f8fa; }
+    .sheet-grid td { min-width: 48px; cursor: cell; }
+    .sheet-grid td.sel { background-image: linear-gradient(rgba(124,106,247,0.14), rgba(124,106,247,0.14)); }
+    .sheet-grid td.cur { outline: 2px solid #7c6af7; outline-offset: -2px; }
+    /* Editing a cell: an I-beam, a green frame and a light-yellow field, as in a spreadsheet. */
+    .sheet-grid td.editing { padding: 0; outline: 2px solid #1a7f37; outline-offset: -2px; cursor: text; box-shadow: 0 0 0 3px rgba(26,127,55,0.18); }
+    .sheet-input { width: 100%; min-width: 80px; border: none; outline: none; padding: 3px 7px; font: inherit; color: #1f2328; background: #fffbe6; cursor: text; caret-color: #1a7f37; }
+    .sheet.edge-mode .sheet-grid td.sel { background-image: none; }
+    .sheet.edge-mode .sheet-grid td.cur { outline: none; }
+    /* Lines: strips over each edge between cells (sheet-ui.js renderEdges). */
+    .sheet-edges { position: absolute; left: 0; top: 0; width: 0; height: 0; z-index: 1; }
+    .sheet-edge { position: absolute; cursor: pointer; }
+    .sheet-edge.h { height: 7px; }
+    .sheet-edge.v { width: 7px; }
+    .sheet-edge::before { content: ''; position: absolute; inset: 0; border-radius: 3px; }
+    .sheet-edge:hover::before { background: rgba(124,106,247,0.28); }
+    .sheet-edge.picked::before { background: rgba(124,106,247,0.6); }
+    .sheet-edge::after { content: ''; position: absolute; box-sizing: border-box; }
+    .sheet-edge.h::after { left: -3px; right: -3px; top: 50%; transform: translateY(-50%); }
+    .sheet-edge.v::after { top: -3px; bottom: -3px; left: 50%; transform: translateX(-50%); }
+    /* --lc: the line's colour (set on coloured edges). */
+    .sheet-edge.h.w05::after { height: 1px; background: var(--lc, #6e7781); }
+    .sheet-edge.h.w1::after { height: 2px; background: var(--lc, #1f2328); }
+    .sheet-edge.h.w2::after { height: 5px; border-top: 2px solid var(--lc, #1f2328); border-bottom: 2px solid var(--lc, #1f2328); }
+    .sheet-edge.v.w05::after { width: 1px; background: var(--lc, #6e7781); }
+    .sheet-edge.v.w1::after { width: 2px; background: var(--lc, #1f2328); }
+    .sheet-edge.v.w2::after { width: 5px; border-left: 2px solid var(--lc, #1f2328); border-right: 2px solid var(--lc, #1f2328); }
+    .sheet-edge.picked.w0::after { background: none; border: 0 dashed #7c6af7; }
+    .sheet-edge.h.picked.w0::after { border-top-width: 2px; }
+    .sheet-edge.v.picked.w0::after { border-left-width: 2px; }
+    .sheet.is-editing .sheet-edge { pointer-events: none; }
     body.wide .output-preview { height: clamp(200px, calc(var(--popup-h) * 0.55), 480px); }
     .seg-sm button { padding: 2px 9px; font-size: 10.5px; }
     .output-code::-webkit-scrollbar { width: 3px; }
@@ -341,6 +423,7 @@
     html body.windowed textarea.formula-text { height: clamp(64px, calc(var(--popup-h) * 0.131), 300px); }
     html body.windowed .output-code { max-height: clamp(110px, calc(var(--popup-h) * 0.42), 1400px); }
     html body.windowed .output-preview { height: clamp(160px, calc(var(--popup-h) * 0.55), 1600px); }
+    html body.windowed .output-sheet { height: clamp(220px, calc(var(--popup-h) * 0.66), 1700px); }
     html body.windowed .chat-messages { max-height: clamp(110px, calc(var(--popup-h) * 0.3), 900px); }
     html body.windowed .chat-input { max-height: clamp(64px, calc(var(--popup-h) * 0.138), 300px); }
     html body.windowed .history-section.open .history-list { max-height: clamp(140px, calc(var(--popup-h) * 0.4), 900px); }
@@ -414,10 +497,11 @@
     <!-- TABLE TAB — no options row -->
     <div class="panel active" id="panel-table">
       <div class="dropzone" id="tableDropzone">
-        <input type="file" id="tableImageInput" accept="image/*" />
+        <!-- An image goes to the AI; a spreadsheet (.xlsx / .csv / .tsv) is read here, every table in it. -->
+        <input type="file" id="tableImageInput" accept="image/*,.xlsx,.csv,.tsv,text/csv,text/tab-separated-values,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" />
         <div class="dropzone-icon">⊞</div>
-        <div class="dropzone-text"><strong>Drop or paste</strong> a table image</div>
-        <div class="dropzone-sub">Ctrl+V · drag &amp; drop · click to browse</div>
+        <div class="dropzone-text"><strong>Drop or paste</strong> a table image or spreadsheet</div>
+        <div class="dropzone-sub">Ctrl+V · drag &amp; drop · click to browse · image, .xlsx, .csv, or cells copied from Excel / Google Sheets</div>
       </div>
       <div class="preview-wrap" id="tablePreviewWrap">
         <img class="preview-img" id="tablePreview" />
@@ -494,6 +578,7 @@
           <div class="seg seg-sm" id="viewSwitch" role="group" aria-label="Output view">
             <button data-view="code" class="active" aria-pressed="true">Code</button>
             <button data-view="preview" aria-pressed="false" title="Show the rendered result">Preview</button>
+            <button data-view="sheet" aria-pressed="false" title="Edit the table like a spreadsheet">Sheet</button>
           </div>
           <span class="swap-group" id="swapGroup"></span>
           <button class="btn-clear-output" id="clearOutput">Clear</button>
@@ -504,6 +589,8 @@
       <!-- Rendered result, in a shadow root (styles isolated). Content is sanitized in
            renderPreviewInto(); the extension CSP also blocks inline scripts. -->
       <div class="output-preview" id="outputPreview" role="region" aria-label="Rendered preview" hidden></div>
+      <!-- Spreadsheet editor for table results (sheet.js + sheet-ui.js). -->
+      <div class="output-sheet" id="outputSheet" role="region" aria-label="Table as a sheet" hidden></div>
     </div>
 
     <!-- CHAT -->
@@ -541,8 +628,11 @@
   <script src="vendor/katex.min.js"></script>
   <script src="vendor/marked.umd.js"></script>
   <script src="providers.js"></script>
+  <script src="vendor/fflate.min.js"></script>
   <script src="preview.js"></script>
   <script src="guard.js"></script>
+  <script src="sheet.js"></script>
+  <script src="sheet-ui.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

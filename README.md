@@ -17,7 +17,7 @@ Provide a tool to conveniently convert between images of formulas and tables to 
 - Markdown is rendered GitHub-style with [marked](https://marked.js.org); math in all formats is rendered with [KaTeX](https://katex.org) as MathML.
 - HTML is shown as-is.
 
-The preview is drawn inside the popup in an isolated shadow root. Before it is shown, scripts, embedded frames, forms, event handlers, remote images and non-web links are removed, and the extension's CSP blocks inline scripts as well, so rendered output can't do anything in the extension. Both libraries are bundled in `latex-extension/vendor/` (MIT licensed) because Chrome extensions can't load remote code.
+The preview is drawn inside the popup in an isolated shadow root. Before it is shown, scripts, embedded frames, forms, event handlers, remote images and non-web links are removed, and the extension's CSP blocks inline scripts as well, so rendered output can't do anything in the extension. Web and mail links stay clickable and open in a new browser tab; an address without `https://` (`www.example.com`, `example.com/page`) is opened as https, and `name@example.com` as mail. Both libraries are bundled in `latex-extension/vendor/` (MIT licensed) because Chrome extensions can't load remote code.
 
 Markdown has no merged cells, colors or border lines, so those are simplified when converting a table to Markdown. HTML is only ever rendered inside the cleaned preview.
 
@@ -31,6 +31,28 @@ Type a change in **Refine with follow-up** ("add a row", "make the header bold",
 - **↶ / ↷** step through versions: the first result, each accepted revision and each ⇄ switch. The next follow-up edits the version on screen.
 
 The checks live in `latex-extension/guard.js`.
+
+## Editing tables in the Sheet view
+On the Table tab, a result made only of tables can be opened as a spreadsheet: switch the output from **Code | Preview** to **Sheet**. With several tables, the Sheet view has a tab per table (**Table 1**, **Table 2**, …); an edit rewrites only that table's part of the code. Formulas and mixed output (a table with notes around it) stay in Code and Preview.
+
+- **Edit cells directly.** Click a cell and type, or press Enter / F2 / double-click to edit; Enter or Tab saves and moves on, Esc cancels, Delete clears. Arrow keys move; Shift+arrows or dragging select a range. While a cell is being edited it has a green frame, a light-yellow field and a text (I-beam) cursor, and the line under the grid says which cell you are editing.
+- **Lines (cell edges).** Click any edge between cells to select it. Each further click adds or removes an edge, dragging along edges selects all of them, and a double-click takes the whole row or column line. Then choose **None**, **─ Line** or **═ Double** in the *Lines* bar (Delete removes the lines). **▦ All**, **□ Outline** and **┼ Inside** select the edges of the selected cells. With no edge selected, the line buttons apply to every edge of the selected cells. Esc or a click on a cell finishes. In LaTeX, a line across the table is `\hline` (or `\toprule`/`\midrule`/`\bottomrule` in booktabs tables), a partial one `\cline` / `\cmidrule`, a partial double one `\hhline`, a vertical line in every row goes in the column spec, and in some rows only through `\multicolumn{1}{…|}`. HTML uses cell borders. Markdown has no lines; they are kept and come back when you switch to LaTeX or HTML.
+- **Toolbar:** insert a row above/below or a column left/right, delete or move rows and columns, toggle the header row, align left/centre/right, **B**old and *I*talic (also ⌘/Ctrl+B and ⌘/Ctrl+I), and the caption.
+- **Cell text:** write math as `$\leq 305$`, bold as `**text**` and italic as `*text*`. Use `\$` and `\*` for a literal `$` or `*`.
+- **Colours.** Three buttons in the toolbar, **A▾** (text), **▧▾** (fill) and **─▾** (lines), each show the colour of what is selected and open a small palette of 12 colours. **More…** adds 8 more and a field for any `#rrggbb` (press Enter). **✕ Black** / **✕ No fill** goes back to the default. Esc or a click elsewhere closes the palette. **─▾** colours the selected edges, or every edge of the selected cells when no edge is selected. Colouring an edge that has no line draws a line there. In LaTeX, text and fill use `\textcolor` / `\cellcolor`, horizontal lines `\arrayrulecolor`, and vertical lines `!{\color{…}\vrule}` in the column spec. The packages they need (`xcolor` with the `table` option, `array`) are listed in the comment at the top. HTML uses inline colours. Markdown has no colours; they are kept and come back when you switch to LaTeX or HTML.
+- **Merged cells** from the original table are shown and kept, but can't be edited in the sheet yet (ask a follow-up for those).
+- Each edit rewrites the code in the current format and becomes a version, so **↶ / ↷** (or ⌘/Ctrl+Z / ⌘/Ctrl+Y in the sheet) undo it. Edits made in the sheet and by follow-ups mix freely. Opening the Sheet view on its own never rewrites the AI's code.
+- **⇄ LaTeX / Markdown / HTML** converts table results locally from the sheet: instantly, with no API request. Output the sheet can't read still goes through the AI.
+
+**Tables from a spreadsheet (no AI needed):** drop an `.xlsx`, `.csv` or `.tsv` file on the Table tab's dropzone (or click it to browse), or copy cells in Excel, Numbers or Google Sheets and paste them anywhere in the Table tab (cells win over the picture Excel also puts on the clipboard). For Google Sheets, copy the cells or use *File → Download → .xlsx / .csv*. Old `.xls` and `.ods` files can't be read: save them as `.xlsx` or `.csv`.
+- **Every table is found.** A table is a block of filled cells bounded by empty rows and columns (like Excel's "current region"), at least 2 rows × 2 columns, on any visible worksheet. Several tables are stacked one under another in reading order (sheet by sheet, top to bottom, left to right); LaTeX lists the packages they need once at the top.
+- **Only the tables.** Titles directly above a table (one cell in the first column, or merged across it), notes under it ("Source: …", "Note: …"), stray cells and single rows are left out. A grouped header (such as *Score* over *Pre / Post*) stays.
+- The first row of each table is its header, number columns are right-aligned, and bold, italic, colours, alignment and merged cells are kept (pasted cells also keep their borders). Tables without lines get a line above, under the header and at the bottom.
+- Each import or paste starts a result with its own Recent Requests entry, so follow-ups, ⇄ and history work as usual.
+
+**Getting the data out:** **Copy cells** copies tab-separated cells that paste straight into Excel or Google Sheets (⌘/Ctrl+C copies the selected range), and **Download .csv** saves the table as a CSV file. **Copy** still copies the code.
+
+The table model, readers and writers are in `latex-extension/sheet.js`, and the grid in `latex-extension/sheet-ui.js`. Excel files are unzipped with [fflate](https://github.com/101arrowz/fflate) (MIT, bundled in `vendor/`).
 
 ## Resizing the popup
 Drag either bottom corner of the popup to resize it, from 340 × 420 up to Chrome's limit of 800 × 600 (double-click a corner to reset; arrow keys work when a corner is focused). The size is remembered. At 640 px wide and above, the popup switches to two columns, inputs on the left and output, chat and history on the right, and the boxes (output, preview, image, text boxes, chat, history) grow with the popup's height.
@@ -70,7 +92,7 @@ Only providers with an image-capable model are supported, since converting image
 To add a provider, add an entry to `latex-extension/providers.js` and add its origin to `host_permissions` and the CSP `connect-src` in `manifest.json`.
 
 ## Tests
-Run `node tests/popup.test.js` and `node tests/guard.test.js` (Node 18+, no dependencies). The tests use mocked storage and network calls, so no API keys are needed. `guard.test.js` includes real-world chatty replies as regression cases.
+Run `node tests/popup.test.js`, `node tests/guard.test.js` and `node tests/sheet.test.js` (Node 18+, no dependencies). The tests use mocked storage and network calls, so no API keys are needed. `guard.test.js` includes real-world chatty replies as regression cases. `sheet.test.js` round-trips tables through the sheet model (LaTeX, Markdown, HTML, CSV/TSV and a generated .xlsx), including lines and colours, and covers the editing operations.
 
 **Live follow-up evaluation** (optional, uses your API credits, ≈ 45 requests for a full run):
 

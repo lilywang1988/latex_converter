@@ -6,8 +6,8 @@
 // \multirow, colors, bold/italic, captions), equation/align blocks, inline
 // math, sections and lists.
 //
-// The result is only ever shown inside a fully sandboxed iframe (no scripts,
-// no network, no forms, no popups) — see buildPreviewDocument().
+// The result is shown in the popup inside a shadow root after sanitizing (see
+// renderPreviewInto); buildPreviewDocument() builds a locked-down standalone page.
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -218,51 +218,130 @@ function parseColSpec(spec) {
     s = s.replace(/\*\{(\d+)\}\{([^{}]*)\}/, (_, n, c) => c.repeat(Math.min(50, +n)));
   }
   const cols = [];
-  let pendingBorder = 0;
+  let pendingBorder = 0, pendingColor = null;
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     if (ch === '|') { if (cols.length) cols[cols.length - 1].right++; else pendingBorder++; continue; }
-    if ((ch === '@' || ch === '!' || ch === '>' || ch === '<') && s[i + 1] === '{') { i = matchBrace(s, i + 1); if (i < 0) break; continue; }
+    // A coloured line: !{\color{red}\vrule} (two \vrule: a double line).
+    if (ch === '!' && s[i + 1] === '{') {
+      const end = matchBrace(s, i + 1);
+      if (end < 0) break;
+      const inner = s.slice(i + 2, end);
+      const n = (inner.match(/\\vrule/g) || []).length;
+      const cm = inner.match(/\\color(?:\[([^\]]*)\])?\{([^}]*)\}/);
+      if (n) {
+        const color = cm ? { model: cm[1] || null, spec: cm[2] } : null;
+        if (cols.length) { cols[cols.length - 1].right += Math.min(2, n); cols[cols.length - 1].rightColor = color; }
+        else { pendingBorder += Math.min(2, n); pendingColor = color; }
+      }
+      i = end; continue;
+    }
+    if ((ch === '@' || ch === '>' || ch === '<') && s[i + 1] === '{') { i = matchBrace(s, i + 1); if (i < 0) break; continue; }
     let align = { l: 'left', c: 'center', r: 'right', X: 'left', S: 'center' }[ch];
     if ('pmb'.includes(ch) && s[i + 1] === '{') { align = 'left'; i = matchBrace(s, i + 1); if (i < 0) break; }
     if (!align) continue;
-    cols.push({ align, left: pendingBorder, right: 0 });
-    pendingBorder = 0;
+    cols.push({ align, left: pendingBorder, right: 0, leftColor: pendingColor, rightColor: null });
+    pendingBorder = 0; pendingColor = null;
   }
   return cols;
 }
 
-const RULE_RE = /^\s*(\\(hline|toprule|midrule|bottomrule|hhline\{[^}]*\})|\\(cline|cmidrule)(\([^)]*\))?\{[^}]*\})\s*/;
+const RULE_RE = /^\s*(\\(hline|toprule|midrule|bottomrule|hhline\{[^}]*\})|\\(cline|cmidrule)(\([^)]*\))?\{[^}]*\}|\\arrayrulecolor(\[[^\]]*\])?\{[^}]*\})\s*/;
 
-function renderTabular(spec, body, caption) {
+// The rules before a row → { top, seg }: top is the heaviest (0 none, 0.5 thin
+// \midrule/\cmidrule, 1 \hline/\toprule, 2 double \hline\hline); seg is the weight
+// per column when the line is not the same across the table (\cline, \cmidrule,
+// \hhline), otherwise null.
+// Colours: \arrayrulecolor{…} applies to the rules after it (it carries over rows),
+// so `color` comes in and the colour in force at the end goes out; segColor has
+// the colour of each column's line ({ model, spec } or null = black).
+function readRules(chunk, ncols, color = null) {
+  let full = 0, hlines = 0, fullColor = null;
+  const seg = new Array(ncols).fill(0), segColor = new Array(ncols).fill(null);
+  let partial = false;
+  for (let m; (m = chunk.match(RULE_RE));) {
+    const r = m[0].trim();
+    const ac = r.match(/^\\arrayrulecolor(?:\[([^\]]*)\])?\{([^}]*)\}/);
+    if (ac) { color = /^black$/i.test(ac[2]) && !ac[1] ? null : { model: ac[1] || null, spec: ac[2] }; chunk = chunk.slice(m[0].length); continue; }
+    if (/^\\(hline|toprule|bottomrule|midrule)/.test(r)) fullColor = color;
+    if (/^\\hline/.test(r)) { hlines++; full = Math.max(full, Math.min(2, hlines)); }
+    else if (/^\\(toprule|bottomrule)/.test(r)) full = Math.max(full, 1);
+    else if (/^\\midrule/.test(r)) full = Math.max(full, 0.5);
+    else if (/^\\hhline/.test(r)) {
+      partial = true;
+      let c = 0;
+      for (const ch of r.slice(r.indexOf('{') + 1, -1)) {
+        if (ch === '-' || ch === '=' || ch === '~') { if (c < ncols) seg[c] = Math.max(seg[c], ch === '=' ? 2 : ch === '-' ? 1 : 0); c++; }
+      }
+    } else {
+      const g = r.match(/\{(\d+)\s*-\s*(\d+)\}/);
+      // \cline is as heavy as \hline; \cmidrule as light as \midrule.
+      const wt = /^\\cline/.test(r) ? 1 : 0.5;
+      if (g) { partial = true; for (let c = +g[1] - 1; c < Math.min(ncols, +g[2]); c++) if (c >= 0) { seg[c] = Math.max(seg[c], wt); segColor[c] = color; } }
+    }
+    chunk = chunk.slice(m[0].length);
+  }
+  const merged = seg.map(w => Math.max(w, full));
+  const top = Math.max(full, ...seg);
+  const uniform = merged.every(w => w === merged[0]);
+  const colors = segColor.map((c, i) => (seg[i] > 0 && seg[i] >= full ? c : full ? fullColor : null));
+  return { rest: chunk, top, seg: partial && !uniform ? merged : null, colors: colors.some(Boolean) ? colors : null, color };
+}
+// Combine two rule readings (e.g. a rule line under the last row).
+function maxRules(a, b, ncols) {
+  const segA = a.seg || new Array(ncols).fill(a.top || 0), segB = b.seg || new Array(ncols).fill(b.top || 0);
+  const seg = segA.map((w, i) => Math.max(w, segB[i]));
+  const colors = seg.map((_, i) => (segB[i] >= segA[i] && segB[i] ? b.colors?.[i] : a.colors?.[i]) || null);
+  return { top: Math.max(a.top || 0, b.top || 0), seg: seg.every(w => w === seg[0]) ? null : seg, colors: colors.some(Boolean) ? colors : null };
+}
+// The weight of a line along columns c … c+span-1 (the heaviest, for a merged cell).
+function ruleAt(top, seg, c, span) {
+  if (!seg) return top || 0;
+  return Math.max(0, ...seg.slice(c, c + span));
+}
+function ruleCss(w, color) {
+  const c = (color && cssColor(color.model, color.spec)) || '#000';
+  return w >= 2 ? `3px double ${c}` : w >= 1 ? `1px solid ${c}` : `0.5px solid ${c}`;
+}
+const colorAt = (colors, c, span) => (colors ? colors.slice(c, c + span).find(Boolean) || null : null);
+
+// Parse a tabular body into rows of positioned cells (shared by the preview and
+// the Sheet view). Cells keep their raw LaTeX content.
+// → { cols, ncols, rows: [{ top, topSeg, bottom, bottomSeg, rowColor, rowColorTex, cells: [{ content, col, span, rowspan, align, left, right, bg, bgTex }] }] }
+//   (bg / rowColor are CSS; bgTex / rowColorTex keep the LaTeX { model, spec };
+//   topSeg / bottomSeg: per-column weights of a partial line, see readRules.)
+function parseTabular(spec, body) {
   const cols = parseColSpec(spec);
   const ncols = Math.max(1, cols.length);
   // Rows split on \\ (top level); leading rules belong to the row they precede.
   const chunks = splitTop(body, '\\\\').map(c => c.replace(/^\s*\[[^\]]*\]/, ''));
   const rows = [];
-  let pendingTop = 0;
+  let pending = null, ruleColor = null;
   for (const raw of chunks) {
-    let chunk = raw;
-    let top = pendingTop; pendingTop = 0;
-    let rowColor = null;
-    for (let m; (m = chunk.match(RULE_RE));) { top = Math.max(top, /hline|toprule|bottomrule|hhline/.test(m[0]) ? 1 : 0.5); chunk = chunk.slice(m[0].length); }
+    const rules = readRules(raw, ncols, ruleColor);
+    ruleColor = rules.color;
+    let chunk = rules.rest;
+    let line = pending ? maxRules(pending, rules, ncols) : rules;
+    pending = null;
+    let rowColor = null, rowColorTex = null;
     const rc = chunk.match(/^\s*\\rowcolor(\[[^\]]*\])?\{([^}]*)\}/);
-    if (rc) { rowColor = cssColor(rc[1]?.slice(1, -1), rc[2]); chunk = chunk.slice(rc[0].length); }
+    if (rc) { rowColor = cssColor(rc[1]?.slice(1, -1), rc[2]); rowColorTex = { model: rc[1]?.slice(1, -1) || null, spec: rc[2] }; chunk = chunk.slice(rc[0].length); }
     if (!chunk.trim()) {
       // Only rules: a border under the previous row (e.g. final \hline).
-      if (rows.length) rows[rows.length - 1].bottom = Math.max(rows[rows.length - 1].bottom || 0, top);
-      else pendingTop = top;
+      if (rows.length) {
+        const last = rows[rows.length - 1];
+        const b = maxRules({ top: last.bottom || 0, seg: last.bottomSeg || null, colors: last.bottomColors || null }, line, ncols);
+        last.bottom = b.top; last.bottomSeg = b.seg; last.bottomColors = b.colors;
+      } else pending = line;
       continue;
     }
-    rows.push({ cells: splitTop(chunk, '&'), top, rowColor });
+    rows.push({ cells: splitTop(chunk, '&'), top: line.top, topSeg: line.seg, topColors: line.colors, rowColor, rowColorTex });
   }
 
-  // Build HTML, honouring \multicolumn (colspan) and \multirow (rowspan).
+  // Lay out cells, honouring \multicolumn (colspan) and \multirow (rowspan).
   const covered = new Array(ncols).fill(0); // rows still covered by a multirow above
-  let html = '<table class="latex-table">';
-  if (caption) html += `<caption>${latexInline(caption)}</caption>`;
-  rows.forEach((row, ri) => {
-    html += `<tr${row.rowColor ? ` style="background:${row.rowColor}"` : ''}>`;
+  const out = rows.map((row, ri) => {
+    const cells = [];
     let col = 0;
     for (const rawCell of row.cells) {
       // Under a \multirow, LaTeX still has a (normally empty) cell for that
@@ -277,16 +356,19 @@ function renderTabular(spec, body, caption) {
       }
       if (col >= ncols) break;
       let cell = rawCell.trim(), span = 1, rowspan = 1, align = cols[col]?.align || 'left';
-      let left = cols[col]?.left || 0, right = 0, bg = null;
-      const mc = cell.match(/^\\multicolumn\s*\{(\d+)\}\s*\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}/);
+      let left = cols[col]?.left || 0, right = 0, bg = null, bgTex = null;
+      let leftColor = cols[col]?.leftColor || null, rightColor = null;
+      // \multicolumn{n}{spec}{text}; the spec may nest braces (!{\color[HTML]{…}\vrule}).
+      const mch = cell.match(/^\\multicolumn\s*/);
+      const mc = mch && readArgs(cell, mch[0].length, 3);
       if (mc) {
-        const got = readArgs(cell, mc[0].length, 1);
-        span = Math.max(1, Math.min(ncols - col, +mc[1] || 1));
-        const c2 = parseColSpec(mc[2])[0];
-        if (c2) { align = c2.align; left = c2.left; right = c2.right; }
-        cell = got ? got.args[0] : cell.slice(mc[0].length);
+        span = Math.max(1, Math.min(ncols - col, +mc.args[0] || 1));
+        const c2 = parseColSpec(mc.args[1])[0];
+        if (c2) { align = c2.align; left = c2.left; right = c2.right; leftColor = c2.leftColor; rightColor = c2.rightColor; }
+        cell = mc.args[2];
       } else {
         right = cols[col + span - 1]?.right || 0;
+        rightColor = cols[col + span - 1]?.rightColor || null;
       }
       const mr = cell.trim().match(/^\\multirow\s*(\[[^\]]*\])?\s*\{(-?\d+)\}/);
       if (mr) {
@@ -297,18 +379,35 @@ function renderTabular(spec, body, caption) {
         for (let k = 0; k < span; k++) if (col + k < ncols) covered[col + k] = rowspan - 1;
       }
       const cc = cell.match(/\\cellcolor(\[[^\]]*\])?\{([^}]*)\}/);
-      if (cc) { bg = cssColor(cc[1]?.slice(1, -1), cc[2]); cell = cell.replace(cc[0], ''); }
-      const styles = [`text-align:${align}`];
-      if (left) styles.push(`border-left:${left > 1 ? 'double 3px' : '1px solid'} #000`);
-      if (right) styles.push(`border-right:${right > 1 ? 'double 3px' : '1px solid'} #000`);
-      if (row.top) styles.push(`border-top:${row.top >= 1 ? '1px' : '0.5px'} solid #000`);
-      if (row.bottom || (rowspan > 1 && rows[ri + rowspan - 1]?.bottom)) styles.push('border-bottom:1px solid #000');
-      if (bg) styles.push(`background:${bg}`);
-      html += `<td${span > 1 ? ` colspan="${span}"` : ''}${rowspan > 1 ? ` rowspan="${rowspan}"` : ''} style="${styles.join(';')}">${latexInline(cell)}</td>`;
+      if (cc) { bg = cssColor(cc[1]?.slice(1, -1), cc[2]); bgTex = { model: cc[1]?.slice(1, -1) || null, spec: cc[2] }; cell = cell.replace(cc[0], ''); }
+      cells.push({ content: cell, col, span, rowspan, align, left, right, leftColor, rightColor, bg, bgTex });
       col += span;
     }
     // Columns at the end of the row still covered by a multirow.
     for (; col < ncols; col++) if (covered[col] > 0) covered[col]--;
+    return { top: row.top, topSeg: row.topSeg || null, topColors: row.topColors || null, bottom: row.bottom || 0, bottomSeg: row.bottomSeg || null, bottomColors: row.bottomColors || null, rowColor: row.rowColor, rowColorTex: row.rowColorTex, cells };
+  });
+  return { cols, ncols, rows: out };
+}
+
+function renderTabular(spec, body, caption) {
+  const { rows } = parseTabular(spec, body);
+  let html = '<table class="latex-table">';
+  if (caption) html += `<caption>${latexInline(caption)}</caption>`;
+  rows.forEach((row, ri) => {
+    html += `<tr${row.rowColor ? ` style="background:${row.rowColor}"` : ''}>`;
+    for (const c of row.cells) {
+      const styles = [`text-align:${c.align}`];
+      if (c.left) styles.push(`border-left:${ruleCss(c.left > 1 ? 2 : 1, c.leftColor)}`);
+      if (c.right) styles.push(`border-right:${ruleCss(c.right > 1 ? 2 : 1, c.rightColor)}`);
+      const top = ruleAt(row.top, row.topSeg, c.col, c.span);
+      if (top) styles.push(`border-top:${ruleCss(top, colorAt(row.topColors, c.col, c.span))}`);
+      const last = rows[ri + c.rowspan - 1];
+      const bottom = last ? ruleAt(last.bottom, last.bottomSeg, c.col, c.span) : 0;
+      if (bottom) styles.push(`border-bottom:${ruleCss(bottom >= 2 ? 2 : 1, colorAt(last.bottomColors, c.col, c.span))}`);
+      if (c.bg) styles.push(`background:${c.bg}`);
+      html += `<td${c.span > 1 ? ` colspan="${c.span}"` : ''}${c.rowspan > 1 ? ` rowspan="${c.rowspan}"` : ''} style="${styles.join(';')}">${latexInline(c.content)}</td>`;
+    }
     html += '</tr>';
   });
   return html + '</table>';
@@ -487,6 +586,8 @@ const PREVIEW_CSS = `
   td, th { padding: 4px 10px; vertical-align: middle; }
   caption, .caption, figcaption { caption-side: top; padding: 4px 0 8px; font-weight: 600; text-align: center; }
   figure { margin: 8px 0; }
+  /* Stacked tables (several tables in one result) are kept apart. */
+  table + table, figure + figure, figure + table, table + figure { margin-top: 18px; }
   .fmt-markdown table { margin-left: 0; }
   .fmt-markdown table th, .fmt-markdown table td { border: 1px solid #d0d7de; }
   .fmt-markdown table th { background: #f6f8fa; }
@@ -524,6 +625,21 @@ const PREVIEW_SHADOW_CSS = PREVIEW_CSS
 
 const DROP_TAGS = 'script,style,link,meta,base,iframe,frame,frameset,object,embed,applet,form,input,button,textarea,select,video,audio,source,track,svg,canvas,template,title,noscript';
 
+// A link target the preview can open: web and mail links, with "www.example.com",
+// "example.com/page" and "//example.com" read as https and "name@example.com" as
+// mail. Anything else (javascript:, data:, relative paths) → null.
+function normalizeHref(raw) {
+  const v = String(raw || '').trim();
+  if (!v) return null;
+  if (/^(https?:|mailto:)/i.test(v) || v.startsWith('#')) return v;
+  if (/^\/\/[^/\s]/.test(v)) return 'https:' + v;
+  if (/^[^\s@/:]+@[^\s@/:]+\.[a-z]{2,}$/i.test(v)) return 'mailto:' + v;
+  // A file name ("notes.txt", "data.csv") is not a website.
+  if (!/^www\./i.test(v) && /^[^/?#]+\.(txt|pdf|png|jpe?g|gif|svg|csv|tsv|xlsx?|docx?|pptx?|html?|md|tex|bib|js|css|json|zip)$/i.test(v)) return null;
+  if (/^(www\.)?[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}(:\d+)?([/?#]\S*)?$/i.test(v)) return 'https://' + v;
+  return null;
+}
+
 // Strip anything active or network-reaching from rendered HTML. DOMParser
 // documents are inert, so nothing runs or loads while it is cleaned.
 function sanitizePreviewHtml(html) {
@@ -534,10 +650,16 @@ function sanitizePreviewHtml(html) {
       const name = a.name.toLowerCase(), v = a.value.trim().toLowerCase();
       if (name.startsWith('on') || ['srcset', 'formaction', 'background', 'ping'].includes(name)) el.removeAttribute(a.name);
       else if ((name === 'src' || name === 'poster') && !v.startsWith('data:image/')) el.removeAttribute(a.name);
-      else if ((name === 'href' || name === 'xlink:href') && !/^(https?:|mailto:|#)/.test(v)) el.removeAttribute(a.name);
+      else if (name === 'href' || name === 'xlink:href') {
+        const href = normalizeHref(a.value);
+        if (href) el.setAttribute(a.name, href); else el.removeAttribute(a.name);
+      }
       else if (name === 'style' && /url\s*\(|expression\s*\(|@import/i.test(a.value)) el.removeAttribute(a.name);
     }
-    if (el.tagName === 'A') { el.setAttribute('target', '_blank'); el.setAttribute('rel', 'noopener noreferrer'); }
+    if (el.tagName === 'A') {
+      el.setAttribute('target', '_blank'); el.setAttribute('rel', 'noopener noreferrer');
+      if (el.hasAttribute('href') && !el.getAttribute('href').startsWith('#')) el.setAttribute('title', el.getAttribute('href') + ' (opens in a new tab)');
+    }
   }
   return [...document.importNode(d.body, true).childNodes];
 }
@@ -552,8 +674,28 @@ function renderPreviewInto(host, content, format) {
   wrap.className = `preview-root fmt-${format}`;
   wrap.append(...sanitizePreviewHtml(renderPreviewBody(content, format)));
   root.replaceChildren(style, wrap);
+  if (!root.__links) {
+    // Links open in a new browser tab (the popup itself never navigates away).
+    root.__links = true;
+    root.addEventListener('click', e => {
+      const a = e.target.closest?.('a[href]');
+      if (!a) return;
+      const href = a.getAttribute('href');
+      if (href.startsWith('#')) return;
+      e.preventDefault();
+      openLink(href);
+    });
+  }
+}
+function openLink(url) {
+  if (!normalizeHref(url)) return;
+  if (typeof chrome !== 'undefined' && chrome.tabs?.create) chrome.tabs.create({ url, active: true });
+  else window.open(url, '_blank', 'noopener');
 }
 
 if (typeof module !== 'undefined') {
-  module.exports = { renderPreviewInto, sanitizePreviewHtml, PREVIEW_SHADOW_CSS, buildPreviewDocument, renderPreviewBody, latexToHtml, markdownToHtml, renderTabular, parseColSpec, cssColor };
+  module.exports = {
+    parseTabular, parseColSpec, splitTop, readArgs, matchBrace, nextEnv, cssColor, renderTex, latexInline, stripLatexComments, TABLE_ENVS,
+    renderPreviewInto, sanitizePreviewHtml, normalizeHref, PREVIEW_SHADOW_CSS, buildPreviewDocument, renderPreviewBody, latexToHtml, markdownToHtml, renderTabular
+  };
 }
