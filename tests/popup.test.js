@@ -79,7 +79,7 @@ const sandbox = {
 };
 vm.createContext(sandbox);
 // Vendored libraries + preview renderer, loaded the way popup.html loads them.
-for (const f of ['vendor/katex.min.js', 'vendor/marked.umd.js', 'preview.js', 'guard.js']) {
+for (const f of ['vendor/katex.min.js', 'vendor/marked.umd.js', 'vendor/fflate.min.js', 'preview.js', 'guard.js', 'sheet.js', 'sheet-ui.js']) {
   vm.runInContext(fs.readFileSync(path.join(EXT, f), 'utf8'), sandbox, { filename: f });
 }
 vm.runInContext(
@@ -591,29 +591,35 @@ test('Markdown output: table conversion uses the Markdown prompt and records the
   assert.strictEqual(store.saved_requests[0].format, 'markdown');
 });
 
-test('⇄ switch converts the current output to the other format, keeping the conversation', async () => {
+// Tables with something besides the table (here a source line) can't be rebuilt
+// from the sheet, so ⇄ asks the AI.
+const TEX_NOTE = '\\begin{tabular}{cc} a & b \\\\ \\end{tabular}\n\nSource: survey data.';
+const MD_NOTE = '| a | b |\n|---|---|\n\nSource: survey data.';
+const HTML_NOTE = '<table><tr><td>a</td><td>b</td></tr></table>\n<p>Source: survey data.</p>';
+
+test('⇄ switch asks the AI for tables the sheet cannot rebuild, keeping the conversation', async () => {
   const st = freshUI();
   g('__setTab')('table');
-  calls.length = 0; nextResp = anthropicReply('\\begin{tabular}{cc} a & b \\\\ \\end{tabular}');
+  calls.length = 0; nextResp = anthropicReply(TEX_NOTE);
   await g('convertTable()');
   assert.strictEqual(st.table.format, 'latex');
   assert.deepStrictEqual(swapLabels(), ['⇄ Markdown', '⇄ HTML']);
 
-  nextResp = anthropicReply('| a | b |\n|---|---|');
+  nextResp = anthropicReply(MD_NOTE);
   await g('switchOutputFormat')('markdown');
   const body = JSON.parse(calls[calls.length - 1].init.body);
   assert.strictEqual(body.messages.length, 3, 'image turn + LaTeX answer + switch request');
   assert(body.messages.every(m => Object.keys(m).sort().join() === 'content,role'), 'UI-only fields leaked to the API');
   assert.match(lastPrompt(), /Convert your previous LaTeX answer into Markdown/);
   assert.strictEqual(st.table.format, 'markdown');
-  assert.strictEqual(els.outputCode.textContent, '| a | b |\n|---|---|');
+  assert.strictEqual(els.outputCode.textContent, MD_NOTE);
   assert.strictEqual(els.outputLabel.textContent, 'Markdown Output');
   assert.strictEqual(store.saved_requests[0].format, 'markdown');
-  assert.strictEqual(store.saved_requests[0].latex, '| a | b |\n|---|---|');
+  assert.strictEqual(store.saved_requests[0].latex, MD_NOTE);
   assert.strictEqual(st.table.history[2].display, '⇄ Convert to Markdown');
 
   // On to HTML, then back to LaTeX.
-  nextResp = anthropicReply('<table><tr><td>a</td><td>b</td></tr></table>');
+  nextResp = anthropicReply(HTML_NOTE);
   await g('switchOutputFormat')('html');
   assert.match(lastPrompt(), /Convert your previous Markdown answer into HTML/);
   assert.match(lastPrompt(), /colspan and rowspan/);
@@ -621,7 +627,7 @@ test('⇄ switch converts the current output to the other format, keeping the co
   assert.strictEqual(els.outputLabel.textContent, 'HTML Output');
   assert.deepStrictEqual(swapLabels(), ['⇄ LaTeX', '⇄ Markdown']);
 
-  nextResp = anthropicReply('\\begin{tabular}{cc} a & b \\\\ \\end{tabular}');
+  nextResp = anthropicReply(TEX_NOTE);
   await g('switchOutputFormat')('latex');
   assert.match(lastPrompt(), /Convert your previous HTML answer into LaTeX/);
   assert.strictEqual(st.table.format, 'latex');
@@ -631,13 +637,13 @@ test('⇄ switch converts the current output to the other format, keeping the co
 test('a failed ⇄ switch leaves the output and format unchanged', async () => {
   const st = freshUI();
   g('__setTab')('table');
-  nextResp = anthropicReply(TAB('LATEX'));
+  nextResp = anthropicReply(TEX_NOTE);
   await g('convertTable()');
   nextResp = { status: 500, body: { error: { message: 'boom' } } };
   await g('switchOutputFormat')('html');
   assert.strictEqual(st.table.format, 'latex');
   assert.strictEqual(st.table.history.length, 2);
-  assert.strictEqual(els.outputCode.textContent, TAB('LATEX'));
+  assert.strictEqual(els.outputCode.textContent, TEX_NOTE);
   assert.match(els.status.textContent, /boom/);
   assert.deepStrictEqual(swapLabels(), ['⇄ Markdown', '⇄ HTML']);
   assert(els.swapGroup.children.every(b => !b.disabled), 'swap buttons re-enabled');
@@ -745,10 +751,10 @@ test('output format choice is saved and restored', async () => {
 test('only one follow-up runs at a time', async () => {
   const st = freshUI();
   g('__setTab')('table');
-  nextResp = anthropicReply(TAB('LATEX'));
+  nextResp = anthropicReply(TEX_NOTE);   // not a pure table, so ⇄ goes to the AI
   await g('convertTable()');
   let release;
-  nextResp = () => ({ status: 200, body: { content: [{ type: 'text', text: '| LATEX |\n|---|' }] } });
+  nextResp = () => ({ status: 200, body: { content: [{ type: 'text', text: MD_NOTE } ] } });
   const origFetch = sandbox.fetch;
   sandbox.fetch = (url, init) => new Promise(r => { release = () => r(origFetch(url, init)); });
   const first = g('switchOutputFormat')('markdown');
@@ -904,16 +910,209 @@ test('Undo/Redo move through versions, and the next edit starts from the shown o
   assert.strictEqual(els.redoBtn.disabled, true);
 });
 
-test('⇄ switch is a version too, and checked in the target format', async () => {
+test('⇄ on a table converts locally, as a version, with no request', async () => {
   const st = await startTable();
-  nextResp = anthropicReply('Here is the HTML version:\n```html\n<table><tr><td>Sedentary</td><td>≤ 305</td></tr></table>\n```');
   await g('switchOutputFormat')('html');
-  assert.strictEqual(els.outputCode.textContent, '<table><tr><td>Sedentary</td><td>≤ 305</td></tr></table>');
+  assert.strictEqual(calls.length, 0, 'no API call');
+  const html = els.outputCode.textContent;
+  assert.match(html, /^<table style="border-collapse: collapse">/);
+  assert.match(html, /<td[^>]*>Sedentary<\/td><td[^>]*><math><mrow><mo>≤<\/mo><mn>305<\/mn><\/mrow><\/math><\/td>/);
+  assert.match(html, /<th scope="col"[^>]*>5sec<\/th>/);
   assert.strictEqual(st.table.format, 'html');
+  assert.match(bubbles()[1], /Converted to HTML \(locally/);
   assert.deepStrictEqual([...st.table.versions.map(v => v.format)], ['latex', 'html']);
   g('stepVersion')(-1);
   assert.strictEqual(st.table.format, 'latex');
   assert.strictEqual(els.outputCode.textContent, T2);
+});
+
+// ── Sheet view (editable table) ─────────────────────────────────────────────
+const SHEET = () => g('SHEET_API');
+function sheetUI() {
+  const st = freshUI();
+  for (const id of ['undoBtn', 'redoBtn', 'outputBadge', 'status', 'outputSheet', 'outputPreview', 'viewSwitch']) els[id] = fakeEl(id);
+  return st;
+}
+
+test('Sheet view is offered only for a result that is a single table, on the Table tab', async () => {
+  const st = sheetUI();
+  g('__setTab')('table');
+  nextResp = anthropicReply(T2);
+  await g('convertTable()');
+  assert.strictEqual(g('sheetAvailable()'), true);
+  g('setOutputView')('sheet');
+  assert.strictEqual(els.outputSheet.hidden, false);
+  assert.strictEqual(els.outputCode.hidden, true);
+  assert(st.table.versions[0].model, 'model kept with the version');
+  assert.strictEqual(els.outputCode.textContent, T2, 'opening the sheet does not rewrite the code');
+
+  // Not a single table: the code is shown instead (the choice is kept).
+  nextResp = anthropicReply(TEX_NOTE);
+  await g('convertTable()');
+  assert.strictEqual(g('sheetAvailable()'), false);
+  assert.strictEqual(els.outputSheet.hidden, true);
+  assert.strictEqual(els.outputCode.hidden, false);
+  assert.strictEqual(g('outputView'), 'sheet');
+  g('setOutputView')('code', { save: false });
+});
+
+test('an edit in the sheet rewrites the code, becomes a version and updates the saved entry', async () => {
+  const st = sheetUI();
+  g('__setTab')('table');
+  nextResp = anthropicReply(T2);
+  await g('convertTable()');
+  calls.length = 0;
+  const m = g('currentSheetModel()');
+  const edited = SHEET().setCellText(SHEET().insertRow(m, 2), 2, 0, 'Light');
+  g('onSheetEdit')(edited, 'Inserted a row');
+  assert.strictEqual(calls.length, 0, 'no API call');
+  assert.match(els.outputCode.textContent, /Sedentary & \$\\leq 305\$ \\\\\nLight &  \\\\\nVigorously/);
+  assert.strictEqual(st.table.versions.length, 2);
+  assert.strictEqual(els.outputBadge.textContent, 'Inserted a row');
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(store.saved_requests[0].latex, els.outputCode.textContent);
+  // Undo goes back to the AI's code exactly.
+  g('stepVersion')(-1);
+  assert.strictEqual(els.outputCode.textContent, T2);
+  // The next AI follow-up edits the version on screen (after Undo: the AI's own).
+  g('stepVersion')(+1);
+  calls.length = 0;
+  nextResp = anthropicReply(`<output>\n${els.outputCode.textContent.replace('Light', 'Light Activity')}\n</output>`);
+  els.chatInput.value = 'rename Light';
+  await g('sendChatMessage()');
+  assert.match(lastPrompt(), /<current>[\s\S]*Light &/, 'the sheet edit is sent as the current version');
+});
+
+test('⇄ from the sheet keeps edits and converts in every direction locally', async () => {
+  const st = sheetUI();
+  g('__setTab')('table');
+  nextResp = anthropicReply(T2);
+  await g('convertTable()');
+  g('onSheetEdit')(SHEET().toggleFlag(g('currentSheetModel()'), { r0: 1, c0: 0, r1: 1, c1: 0 }, 'bold'), 'Bold');
+  calls.length = 0;
+  await g('switchOutputFormat')('markdown');
+  assert.match(els.outputCode.textContent, /\| \*\*Sedentary\*\* \| \$\\leq 305\$ \|/);
+  await g('switchOutputFormat')('html');
+  assert.match(els.outputCode.textContent, /<strong>Sedentary<\/strong>/);
+  await g('switchOutputFormat')('latex');
+  assert.match(els.outputCode.textContent, /\\textbf\{Sedentary\}/);
+  assert.strictEqual(calls.length, 0);
+  assert.deepStrictEqual([...st.table.versions.map(v => v.format)], ['latex', 'latex', 'markdown', 'html', 'latex']);
+});
+
+test('start an empty sheet / import a CSV: a result with a conversation and a Recent Requests entry', async () => {
+  const st = sheetUI();
+  g('__setTab')('table');
+  g('setOutputFormat')('markdown', { save: false });
+  await g('startSheetResult')(SHEET().emptyModel(2, 2), 'empty sheet');
+  assert.strictEqual(els.outputCode.textContent, '|  |  |\n| :--- | :--- |\n|  |  |');
+  assert.strictEqual(st.table.format, 'markdown');
+  assert.strictEqual(st.table.history.length, 2);
+  assert.strictEqual(store.saved_requests[0].summary, 'empty sheet');
+  assert.strictEqual(g('outputView'), 'sheet');
+  assert.strictEqual(els.outputSheet.hidden, false);
+
+  await g('importSheetFile')({ name: 'scores.csv', type: 'text/csv', text: async () => 'Name,Score\nAda,9\n' });
+  assert.strictEqual(els.outputCode.textContent, '| Name | Score |\n| :--- | ---: |\n| Ada | 9 |');
+  assert.strictEqual(store.saved_requests[0].summary, 'scores.csv');
+  await g('importSheetFile')({ name: 'bad.xlsx', type: '', arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer });
+  assert.match(els.status.textContent, /Couldn't open bad\.xlsx/);
+  g('setOutputFormat')('latex', { save: false });
+  g('setOutputView')('code', { save: false });
+});
+
+test('pasting cells from Excel/Sheets on the Table tab starts a sheet; an image still goes to the dropzone', async () => {
+  sheetUI();
+  g('__setTab')('table');
+  g('setOutputFormat')('html', { save: false });
+  let prevented = false;
+  const clip = (types, files = []) => ({ getData: t => types[t] || '', items: files });
+  g('handleGlobalPaste')({ clipboardData: clip({ 'text/plain': 'a\tb\n1\t2' }), preventDefault: () => { prevented = true; } });
+  await new Promise(r => setTimeout(r, 0));
+  assert(prevented);
+  assert.match(els.outputCode.textContent, /^<table style="border-collapse: collapse">[\s\S]*<th scope="col"[^>]*>a<\/th>[\s\S]*<td[^>]*>1<\/td>/);
+  assert.strictEqual(store.saved_requests[0].summary, 'pasted cells');
+  // Google Sheets: an HTML table (bold kept).
+  g('handleGlobalPaste')({ clipboardData: clip({ 'text/html': '<table><tr><td>Name</td><td>Score</td></tr><tr><td><b>X</b></td><td>2</td></tr></table>', 'text/plain': 'Name\tScore\nX\t2' }), preventDefault() {} });
+  await new Promise(r => setTimeout(r, 0));
+  assert.match(els.outputCode.textContent, /<strong>X<\/strong>/);
+  // Plain prose is not cells.
+  assert.strictEqual(g('clipboardHasCells')(clip({ 'text/plain': 'just some words' })), false);
+  g('setOutputFormat')('latex', { save: false });
+  g('setOutputView')('code', { save: false });
+});
+
+test('lines set in the sheet survive ⇄ through Markdown (which cannot show them)', async () => {
+  sheetUI();
+  g('__setTab')('table');
+  nextResp = anthropicReply(T2);
+  await g('convertTable()');
+  const m = g('currentSheetModel()');
+  g('onSheetEdit')(SHEET().setEdges(m, SHEET().edgeLine(m, 'v:0:1'), 1), 'Lines');
+  assert.match(els.outputCode.textContent, /\\begin\{tabular\}\{r\|c\}/);
+  calls.length = 0;
+  await g('switchOutputFormat')('markdown');
+  assert(!/\|\|/.test(els.outputCode.textContent));
+  await g('switchOutputFormat')('latex');
+  assert.match(els.outputCode.textContent, /\\begin\{tabular\}\{r\|c\}/, 'the line comes back from the kept model');
+  assert.strictEqual(calls.length, 0);
+});
+
+test('a spreadsheet file in the Table dropzone: every table, stacked; a tab per table in the Sheet view', async () => {
+  const st = sheetUI();
+  g('__setTab')('table');
+  g('setOutputFormat')('markdown', { save: false });
+  assert.strictEqual(g('isSpreadsheetFile')({ name: 'Book.XLSX', type: '' }), true);
+  assert.strictEqual(g('isSpreadsheetFile')({ name: 'shot.png', type: 'image/png' }), false);
+  const csv = 'Sales,,,\nRegion,Q1,,Item,Units\nNorth,10,,Tea,5\nNote: draft,,,\n';
+  await g('importSheetFile')({ name: 'report.csv', type: 'text/csv', text: async () => csv });
+  assert.strictEqual(els.outputCode.textContent, '| Region | Q1 |\n| :--- | ---: |\n| North | 10 |\n\n| Item | Units |\n| :--- | ---: |\n| Tea | 5 |');
+  assert.strictEqual(store.saved_requests[0].summary, 'report.csv · 2 tables');
+  assert.strictEqual(g('currentSheetModels()').length, 2);
+  // Editing table 2 rewrites only its part of the code.
+  g('eval')('sheetIndex = 1');
+  const t2 = g('currentSheetModel()');
+  g('onSheetEdit')(SHEET().setCellText(t2, 1, 0, 'Milk'), 'Edited A2');
+  assert.match(els.outputCode.textContent, /\| North \| 10 \|\n\n\| Item \| Units \|\n\| :--- \| ---: \|\n\| Milk \| 5 \|$/);
+  assert.strictEqual(els.outputBadge.textContent, 'Table 2: Edited A2');
+  // ⇄ converts every table locally.
+  calls.length = 0;
+  await g('switchOutputFormat')('latex');
+  assert.strictEqual((els.outputCode.textContent.match(/\\begin\{tabular\}/g) || []).length, 2);
+  assert.match(els.outputCode.textContent, /Milk & 5/);
+  assert.strictEqual(calls.length, 0);
+  assert.strictEqual(st.table.versions.length, 3);
+  // Old formats and files with no table.
+  await g('importSheetFile')({ name: 'old.xls', type: 'application/vnd.ms-excel', arrayBuffer: async () => new ArrayBuffer(4) });
+  assert.match(els.status.textContent, /Couldn't open old\.xls: .*Save it as \.xlsx or \.csv/);
+  await g('importSheetFile')({ name: 'list.csv', type: 'text/csv', text: async () => 'just one line\n' });
+  assert.match(els.status.textContent, /no table found/);
+  g('setOutputFormat')('latex', { save: false });
+  g('setOutputView')('code', { save: false });
+});
+
+test('an AI result with several tables also opens in the Sheet view', async () => {
+  sheetUI();
+  g('__setTab')('table');
+  nextResp = anthropicReply(`<output>\n${T2}\n\n${T2.replace('Sedentary', 'Resting')}\n</output>`);
+  await g('convertTable()');
+  assert.strictEqual(g('currentSheetModels()').length, 2);
+  assert.strictEqual(g('sheetAvailable()'), true);
+});
+
+test('the session keeps the sheet versions and their models', async () => {
+  const st = sheetUI();
+  for (const id of ['tablePreview', 'tablePreviewWrap', 'formulaPreview', 'formulaPreviewWrap']) els[id] = fakeEl(id);
+  g('__setTab')('table');
+  nextResp = anthropicReply(T2);
+  await g('convertTable()');
+  g('onSheetEdit')(SHEET().setCellText(g('currentSheetModel()'), 1, 0, 'Resting'), 'Edited A2');
+  const snap = JSON.parse(JSON.stringify(g('sessionSnapshot()')));
+  st.table.versions = []; st.table.vi = -1; st.table.history = [];
+  assert.strictEqual(g('applySession')(snap), true);
+  assert.strictEqual(st.table.versions.length, 2);
+  assert.strictEqual(st.table.versions[1].model[0].rows[1].cells[0].text, 'Resting');
+  assert.match(els.outputCode.textContent, /Resting & /);
 });
 
 // ── Math operators (≤ ≥ ≠) ───────────────────────────────────────────────────
@@ -958,10 +1157,12 @@ test('conversions apply the operator fix to the model output', async () => {
   assert.strictEqual(els.outputCode.textContent, '<table><tr><td>Sedentary</td><td>≤ 305</td></tr></table>');
   assert.strictEqual(store.saved_requests[0].latex, els.outputCode.textContent);
 
-  // Follow-ups (⇄ switch) are fixed too, in the new format.
-  nextResp = anthropicReply('| Sedentary | $<= 305$ |\n|---|---|');
+  // AI follow-ups (⇄ for a result that isn't only a table) are fixed too, in the new format.
+  nextResp = anthropicReply('<table><tr><td>Sedentary</td><td>305</td></tr></table>\n<p>Source: survey.</p>');
+  await g('convertTable()');
+  nextResp = anthropicReply('| Sedentary | $<= 305$ |\n|---|---|\n\nSource: survey.');
   await g('switchOutputFormat')('markdown');
-  assert.strictEqual(els.outputCode.textContent, '| Sedentary | $\\leq 305$ |\n|---|---|');
+  assert.strictEqual(els.outputCode.textContent, '| Sedentary | $\\leq 305$ |\n|---|---|\n\nSource: survey.');
 });
 
 // ── Preview (rendered output) ────────────────────────────────────────────────
@@ -1047,6 +1248,17 @@ test('preview: HTML is passed through; bad input never throws', () => {
   assert.match(P('$\\frac{a}{$', 'latex'), /katex-error|tex-error|<math|\$/);
 });
 
+test('preview links: bare addresses become https, unsafe ones are dropped', () => {
+  const n = g('normalizeHref');
+  assert.strictEqual(n('www.we-muggles.com'), 'https://www.we-muggles.com');
+  assert.strictEqual(n('arxiv.org/abs/1234'), 'https://arxiv.org/abs/1234');
+  assert.strictEqual(n('//cdn.example.com/x'), 'https://cdn.example.com/x');
+  assert.strictEqual(n('me@example.com'), 'mailto:me@example.com');
+  assert.strictEqual(n('https://a.org'), 'https://a.org');
+  assert.strictEqual(n('#results'), '#results');
+  for (const bad of ['javascript:alert(1)', ' JavaScript:x', 'data:text/html,x', '../x', 'notes.txt', 'file:///etc/passwd']) assert.strictEqual(n(bad), null, bad);
+});
+
 test('preview document is locked down (CSP: no scripts, network or remote images)', () => {
   const doc = g('buildPreviewDocument')('<img src="https://evil.example/x.png"><script>alert(1)</script><a href="https://x">x</a>', 'html');
   assert.match(doc, /<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:">/);
@@ -1081,10 +1293,11 @@ test('Code / Preview switch renders the shown output in its format and is rememb
   assert.match(els.outputPreview.srcdoc, /<mo>≤<\/mo>/);
   assert.strictEqual(sandbox.localStorage.getItem('outputView'), 'preview');
 
-  // New output while previewing re-renders in the new format.
-  nextResp = anthropicReply('<table><tr><td>H</td></tr></table>');
+  // New output while previewing re-renders in the new format (tables convert locally).
+  calls.length = 0;
   await g('switchOutputFormat')('html');
-  assert.match(els.outputPreview.srcdoc, /<body class="fmt-html"><table><tr><td>H<\/td>/);
+  assert.strictEqual(calls.length, 0, 'no request for a table');
+  assert.match(els.outputPreview.srcdoc, /<body class="fmt-html"><table style="border-collapse: collapse">[\s\S]*<th scope="col"[^>]*>a<\/th>/);
 
   g('setOutputView')('code');
   assert.strictEqual(els.outputCode.hidden, false);

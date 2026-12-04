@@ -12,7 +12,7 @@ const state = {
 };
 // Output format chosen with the LaTeX | Markdown | HTML switch (Table and Formula tabs).
 let outputFormat = 'latex';
-// Output view: 'code' (the text) or 'preview' (rendered). Remembered per browser.
+// Output view: 'code' (the text), 'preview' (rendered) or 'sheet' (table editor). Remembered per browser.
 let outputView = 'code';
 // Format of what is currently shown in the output box (for the preview).
 let shownFormat = 'latex';
@@ -1138,13 +1138,19 @@ function visionError(keyObj) {
 
 function setupDropzone(dzId, inputId, wrapId, previewId, tabKey) {
   const dz = $(dzId);
-  $(inputId).addEventListener('change', e => { if (e.target.files[0]) loadImageFile(e.target.files[0], wrapId, previewId, tabKey); });
+  // On the Table tab a spreadsheet file is read locally (every table in it); images go to the AI.
+  const take = file => {
+    if (!file) return;
+    if (tabKey === 'table' && isSpreadsheetFile(file)) importSheetFile(file);
+    else if (file.type.startsWith('image/') || !file.type) loadImageFile(file, wrapId, previewId, tabKey);
+    else showStatus(`${file.name} is not an image${tabKey === 'table' ? ', .xlsx or .csv file' : ''}.`, 'error');
+  };
+  $(inputId).addEventListener('change', e => { take(e.target.files[0]); e.target.value = ''; });
   dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('dragover'); });
   dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
   dz.addEventListener('drop', e => {
     e.preventDefault(); dz.classList.remove('dragover');
-    const f = e.dataTransfer.files[0];
-    if (f?.type.startsWith('image/')) loadImageFile(f, wrapId, previewId, tabKey);
+    take(e.dataTransfer.files[0]);
   });
 }
 
@@ -1175,6 +1181,15 @@ function clearImage(tabKey) {
 function handleGlobalPaste(e) {
   if (activeTab === 'convert') return;
   if ([$('mathInput'), $('chatInput'), $('convertInput')].includes(document.activeElement)) return;
+  if (document.activeElement?.closest?.('#outputSheet, input, textarea, select')) return;
+  // Cells copied from Excel / Google Sheets (Excel also offers an image: cells win).
+  if (activeTab === 'table' && typeof clipboardHasCells === 'function' && clipboardHasCells(e.clipboardData)) {
+    e.preventDefault();
+    const tables = tablesFromClipboard(e.clipboardData);
+    if (tables.length) startSheetResult(tables, tables.length > 1 ? `pasted cells · ${tables.length} tables` : 'pasted cells');
+    else showStatus('No table in the pasted cells: a table needs at least 2 rows and 2 columns.', 'error');
+    return;
+  }
   const items = e.clipboardData?.items;
   if (!items) return;
   for (const item of items) {
@@ -1413,6 +1428,24 @@ async function switchOutputFormat(to) {
   const tab = activeTab;
   const from = state[tab].format;
   if (!state[tab].history.length || !FORMATS[to] || to === from) return;
+  // Tables: rebuilt locally from the table model (instant, no request, nothing lost
+  // that the target format can show). Anything else goes to the AI.
+  const models = tab === 'table' && !conversationBusy ? currentSheetModels() : null;
+  if (models) {
+    const code = SHEET_API.writeTables(models, to);
+    const t = state.table;
+    t.history.push({ role: 'user', content: `Convert the table to ${FORMATS[to].name}.`, display: `⇄ Convert to ${FORMATS[to].name}` },
+                   { role: 'assistant', content: code, display: `Converted to ${FORMATS[to].name} (locally, from the table)` });
+    t.format = to;
+    if (!t.versions?.length) resetVersions(tab, code, to, models);
+    else pushVersion(tab, code, to, JSON.parse(JSON.stringify(models)));
+    appendBubble('user', `⇄ Convert to ${FORMATS[to].name}`);
+    appendBubble('assistant', `Converted to ${FORMATS[to].name} (locally, from the table)`, code);
+    showOutput(code, to);
+    flashOutput(`Converted to ${FORMATS[to].name}`);
+    updateHistoryEntry(t.historyId, code, to);
+    return;
+  }
   // The Convert tab may hold tables, math or prose; treat it like a table+math mix.
   const kind = tab === 'formula' ? 'formula' : 'table';
   const buttons = Array.from($('swapGroup').querySelectorAll('button'));
@@ -1779,7 +1812,7 @@ function showOutput(content, format = state[activeTab]?.format || 'latex') {
   shownFormat = format;
   updateSwapButtons(format);
   updateUndoButtons();
-  refreshPreview();
+  applyOutputView();
   hideStatus();
   saveSessionSoon();
 }
@@ -1787,26 +1820,40 @@ function showOutput(content, format = state[activeTab]?.format || 'latex') {
 // ── Code / Preview ───────────────────────────────────────────────────────────
 
 function loadOutputView() {
-  try { return localStorage.getItem('outputView') === 'preview' ? 'preview' : 'code'; } catch (_) { return 'code'; }
+  try { const v = localStorage.getItem('outputView'); return v === 'preview' || v === 'sheet' ? v : 'code'; } catch (_) { return 'code'; }
 }
 
 function setOutputView(view, { save = true } = {}) {
-  outputView = view === 'preview' ? 'preview' : 'code';
+  outputView = view === 'preview' || view === 'sheet' ? view : 'code';
+  applyOutputView();
+  if (save) { try { localStorage.setItem('outputView', outputView); } catch (_) {} }
+}
+
+// Show the chosen view. The Sheet view is only for table results; for anything
+// else the code is shown (the choice is kept for the next table).
+function applyOutputView() {
+  const sheetOk = sheetAvailable();
+  const view = outputView === 'sheet' && !sheetOk ? 'code' : outputView;
   document.querySelectorAll('#viewSwitch [data-view]').forEach(b => {
-    const on = b.dataset.view === outputView;
+    const on = b.dataset.view === view;
     b.classList.toggle('active', on);
     b.setAttribute('aria-pressed', String(on));
+    if (b.dataset.view === 'sheet') {
+      b.disabled = !sheetOk;
+      b.title = sheetOk ? 'Edit the table like a spreadsheet' : (activeTab === 'table' ? 'The Sheet view needs a result that is only tables' : 'The Sheet view is for the Table tab');
+    }
   });
-  $('outputCode').hidden = outputView === 'preview';
-  $('outputPreview').hidden = outputView !== 'preview';
+  $('outputCode').hidden = view !== 'code';
+  $('outputPreview').hidden = view !== 'preview';
+  if ($('outputSheet')) $('outputSheet').hidden = view !== 'sheet';
   refreshPreview();
-  if (save) { try { localStorage.setItem('outputView', outputView); } catch (_) {} }
+  refreshSheet();
 }
 
 // Render the current output into the preview box (only when visible).
 function refreshPreview() {
   const box = $('outputPreview');
-  if (outputView !== 'preview') return;
+  if (outputView !== 'preview' || box.hidden) return;
   if (typeof renderPreviewInto !== 'function') { box.textContent = 'Preview unavailable.'; return; }
   try { renderPreviewInto(box, $('outputCode').textContent, shownFormat); }
   catch (err) { box.textContent = `Couldn't render a preview: ${err.message}`; }
@@ -1847,15 +1894,16 @@ function clearChatOnly() {
 // accepted revision or format switch. Undo/Redo move through them; the next
 // follow-up edits the version on screen.
 
-function resetVersions(tab, output, format) {
-  state[tab].versions = [{ output, format }];
+function resetVersions(tab, output, format, model = null) {
+  state[tab].versions = [{ output, format, ...(model ? { model } : {}) }];
   state[tab].vi = 0;
+  if (tab === 'table') sheetIndex = 0; // a new result opens on its first table
   if (tab === activeTab) updateUndoButtons();
 }
-function pushVersion(tab, output, format) {
+function pushVersion(tab, output, format, model = null) {
   const t = state[tab];
   t.versions = (t.versions || []).slice(0, (t.vi ?? -1) + 1);
-  t.versions.push({ output, format });
+  t.versions.push({ output, format, ...(model ? { model } : {}) });
   t.vi = t.versions.length - 1;
   if (tab === activeTab) updateUndoButtons();
 }
@@ -1892,6 +1940,115 @@ function flashOutput(text) {
     $('outputSection').classList.remove('flash');
     if (badge) badge.hidden = true;
   }, 2600);
+}
+
+// ── Sheet view ───────────────────────────────────────────────────────────────
+// Table results can be edited as a spreadsheet. The table model (sheet.js) is
+// read from the code when needed and kept with the version; every edit writes
+// new code in the current format and becomes a version (so Undo/Redo work).
+// The code is only rewritten after an edit: viewing the sheet changes nothing.
+
+let sheetView = null;
+
+// The table models of the version on screen, one per table (null = the result is
+// not only tables). Several tables are stacked in the code; the Sheet view shows
+// one at a time, with a tab per table.
+let sheetIndex = 0;
+function currentSheetModels() {
+  if (activeTab !== 'table' || typeof SHEET_API === 'undefined') return null;
+  const v = currentVersion('table');
+  const code = v ? v.output : $('outputCode').textContent;
+  const format = v ? v.format : shownFormat;
+  if (!code || !$('outputSection').classList.contains('visible')) return null;
+  if (v && v.model) return Array.isArray(v.model) ? v.model : [v.model];
+  const ms = SHEET_API.detectTables(code, format);
+  if (ms && v) v.model = ms;
+  return ms;
+}
+// The table shown in the Sheet view.
+function currentSheetModel() {
+  const ms = currentSheetModels();
+  return ms ? ms[Math.min(sheetIndex, ms.length - 1)] : null;
+}
+const sheetAvailable = () => !!currentSheetModels();
+
+function refreshSheet() {
+  const box = $('outputSheet');
+  if (!box || box.hidden) return;
+  const ms = currentSheetModels();
+  if (!ms) return;
+  sheetIndex = Math.max(0, Math.min(sheetIndex, ms.length - 1));
+  if (!sheetView) sheetView = createSheetView(box, {
+    onChange: onSheetEdit,
+    onStatus: (msg, type) => showStatus(msg, type),
+    onUndo: () => stepVersion(-1),
+    onRedo: () => stepVersion(+1),
+    getFormat: () => state.table.format || shownFormat,
+    onTab: i => { sheetIndex = i; refreshSheet(); sheetView.focus(); }
+  });
+  sheetView.setTabs(ms.map((m, i) => ({ label: `Table ${i + 1}`, title: `${m.rows.length} rows × ${m.cols.length} columns` })), sheetIndex);
+  sheetView.render(ms[sheetIndex]);
+}
+
+// An edit in the grid: new code in the current format (all tables), a new version, saved.
+function onSheetEdit(model, label) {
+  const tab = 'table', t = state.table;
+  const format = t.format || shownFormat;
+  const models = JSON.parse(JSON.stringify(currentSheetModels() || [model]));
+  const i = Math.min(sheetIndex, models.length - 1);
+  models[i] = JSON.parse(JSON.stringify(model));
+  const code = SHEET_API.writeTables(models, format);
+  if (!t.history.length) t.history = [{ role: 'user', content: 'Table created in the Sheet view' }, { role: 'assistant', content: code }];
+  if (!t.versions?.length) resetVersions(tab, code, format, models);
+  else pushVersion(tab, code, format, models);
+  showOutput(code, format);
+  flashOutput(models.length > 1 ? `Table ${i + 1}: ${label}` : label);
+  updateHistoryEntry(t.historyId, code, format);
+}
+
+// The tables in a paste: an HTML table (Excel, Google Sheets, web pages; keeps bold,
+// colours and lines) or tab-separated text.
+function tablesFromClipboard(data) {
+  const html = data?.getData?.('text/html') || '';
+  if (/<table[\s>]/i.test(html)) { const ts = SHEET_API.tablesFromHtml(html); if (ts.length) return ts; }
+  const text = data?.getData?.('text/plain') || '';
+  return text.includes('\t') ? SHEET_API.tablesFromText(text, '\t') : [];
+}
+
+const isSpreadsheetFile = f => /\.(xlsx|xlsm|csv|tsv|xls|ods|numbers)$/i.test(f?.name || '') || /spreadsheet|excel|csv|tab-separated/i.test(f?.type || '');
+
+// Start a result from tables (an imported file, pasted cells): built locally, no AI.
+async function startSheetResult(models, summary) {
+  models = Array.isArray(models) ? models : [models];
+  const t = state.table, format = outputFormat;
+  const code = SHEET_API.writeTables(models, format);
+  hideStatus();
+  t.history = [{ role: 'user', content: `${models.length > 1 ? `${models.length} tables` : 'Table'} from ${summary} (read locally, in the Sheet view)` }, { role: 'assistant', content: code }];
+  t.format = format;
+  t.historyId = null;
+  resetVersions('table', code, format, models);
+  if (activeTab !== 'table') selectTab('table');
+  showOutput(code, format);
+  showChatSection();
+  setOutputView('sheet');
+  sheetView?.focus();
+  t.historyId = await addToHistory('table', code, summary, format);
+}
+
+// A spreadsheet file (.xlsx, .csv, .tsv; Google Sheets: File → Download): every
+// table on every visible sheet, stacked; titles, notes and stray cells left out.
+async function importSheetFile(file) {
+  if (!file) return;
+  try {
+    if (/\.(xls|ods|numbers)$/i.test(file.name)) throw new Error('this format can\'t be read here. Save it as .xlsx or .csv, or copy the cells and paste them.');
+    const tables = /\.(xlsx|xlsm)$/i.test(file.name) || /spreadsheetml/.test(file.type)
+      ? SHEET_API.tablesFromXlsx(new Uint8Array(await file.arrayBuffer()))
+      : SHEET_API.tablesFromText(await file.text(), /\.tsv$/i.test(file.name) || /tab-separated/.test(file.type) ? '\t' : undefined);
+    if (!tables.length) throw new Error('no table found (a table needs at least 2 rows and 2 columns).');
+    await startSheetResult(tables, tables.length > 1 ? `${file.name} · ${tables.length} tables` : file.name);
+  } catch (err) {
+    showStatus(`Couldn't open ${file.name}: ${err.message}`, 'error');
+  }
 }
 
 function selectTab(tab) {
