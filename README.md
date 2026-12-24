@@ -10,7 +10,12 @@ Provide a tool to conveniently convert between images of formulas and tables to 
   - **Markdown** uses GitHub-style pipe tables and `$…$` / `$$…$$` math, which render on GitHub, Jupyter, Obsidian and Typora.
   - **HTML** is a self-contained fragment: `<table>` with `colspan`/`rowspan` for merged cells and inline styles for alignment, borders and colors; math is MathML, which Chrome, Firefox and Safari render natively (no MathJax needed).
 - **⇄ buttons** on the output convert the current result to either of the other formats; you can keep refining it in the chat afterwards.
-- **⇄ Convert tab**: paste LaTeX, Markdown or HTML (a table, formulas or a document snippet) and convert it. The source format is detected automatically; choose **From** / **To** to override.
+- **⇄ Convert tab**: converts any mix of paragraphs, headings, lists, formulas and tables into the format under **To**.
+  - **Image:** drop, paste or browse for a picture, such as a screenshot of a page. Everything in it is transcribed in reading order. Pictures and charts inside it are left out, with a note in the chat.
+  - **Text:** paste LaTeX, Markdown, HTML, plain text or a mix. The source format is detected automatically; choose **From** to override. If there is also an image, the image is converted; clear it to convert the text.
+  - **Files:** `.tex`, `.md`, `.html` and `.txt` files load into the text box. Spreadsheets open on the Table tab.
+
+**Cut-off images.** Rows, columns, lines or formulas cut off by the edge of an image are left out instead of guessed, on every tab. The chat says what was left out.
 
 **Preview.** Switch the output between **Code** and **Preview** to see the rendered result:
 - LaTeX tables (`tabular` with `\hline`, `|` borders, `\multicolumn`, `\multirow`, colors, captions), equation/align blocks, sections and lists are rendered by a built-in converter. It covers what this extension produces; it is not a full LaTeX engine.
