@@ -374,20 +374,10 @@ function initPopupResize() {
 }
 
 // ── Own window ──────────────────────────────────────────────────────────────
-// The toolbar popup is capped at 800×600 by Chrome. The ⧉ button opens the same
-// page (popup.html?window) in a normal window that can be any size; there the
-// layout follows the window size instead of the drag grips.
+// By default the icon opens popup.html?window in a floating window (background.js);
+// there the layout follows the window size instead of the drag grips.
 
 const IS_WINDOW = /[?&]window(?:[=&]|$)/.test(typeof location !== 'undefined' ? location.search : '');
-const WINDOW_KEY = 'ownWindow';           // { id, w, h }: last window, so ⧉ refocuses it
-const WINDOW_DEF = { w: 1000, h: 760 };
-
-function loadWindowInfo() {
-  try { return JSON.parse(localStorage.getItem(WINDOW_KEY)) || {}; } catch (_) { return {}; }
-}
-function saveWindowInfo(info) {
-  try { localStorage.setItem(WINDOW_KEY, JSON.stringify({ ...loadWindowInfo(), ...info })); } catch (_) {}
-}
 
 // Size the layout from the window itself (no 800×600 clamp; same minimums).
 function applyWindowSize() {
@@ -406,20 +396,10 @@ const isBusy = () => conversationBusy || [...document.querySelectorAll('.btn-con
 async function openInWindow() {
   if (isBusy()) { showStatus('Wait for the current conversion to finish, then open the window.', 'error'); return; }
   await saveSession();
-  const { id, w, h } = loadWindowInfo();
-  try {
-    if (Number.isInteger(id)) {
-      await chrome.windows.update(id, { focused: true });
-      // Tell the open window to take over this session (it listens for this key).
-      await sessionArea()?.set({ [HANDOFF_KEY]: { from: VIEW_ID, at: Date.now() } });
-      window.close(); return;
-    }
-  } catch (_) { /* that window was closed: open a new one */ }
-  const win = await chrome.windows.create({
-    url: chrome.runtime.getURL('popup.html?window'), type: 'popup', focused: true,
-    width: Number.isFinite(w) ? w : WINDOW_DEF.w, height: Number.isFinite(h) ? h : WINDOW_DEF.h
-  });
-  saveWindowInfo({ id: win.id });
+  const res = await chrome.runtime.sendMessage({ type: 'openWindow' });
+  if (res?.error) throw new Error(res.error);
+  // A window that was already open takes over this session (it listens for this key).
+  await sessionArea()?.set({ [HANDOFF_KEY]: { from: VIEW_ID, at: Date.now() } });
   window.close();
 }
 
@@ -514,12 +494,12 @@ async function restoreSession() {
 
 function initWindowMode() {
   if (!IS_WINDOW) { $('openWindowBtn')?.addEventListener('click', () => openInWindow().catch(err => showStatus('Error: ' + err.message, 'error'))); return; }
-  let t = null;
-  window.addEventListener('resize', () => {
-    applyWindowSize();
-    clearTimeout(t);   // remember the size for next time (outer size, as windows.create expects)
-    t = setTimeout(() => saveWindowInfo({ w: window.outerWidth, h: window.outerHeight }), 300);
-  });
+  window.addEventListener('resize', applyWindowSize);
+  // Remember the size and position for next time.
+  chrome.windows.getCurrent().then(({ id }) => chrome.windows.onBoundsChanged.addListener(w => {
+    if (w.id !== id || w.state !== 'normal') return;
+    chrome.storage.local.set({ windowBounds: { width: w.width, height: w.height, left: w.left, top: w.top } });
+  }));
 }
 
 // Apply the size immediately (this script loads at the end of <body>).
@@ -546,6 +526,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   setupDropzone('formulaDropzone', 'formulaImageInput', 'formulaPreviewWrap', 'formulaPreview', 'formula');
   $('mathInput').addEventListener('input', () => { updateFormulaBtn(); saveInput(); });
+  $('mathInput').addEventListener('keydown', fillExampleOnTab);
   $('convertFormula').addEventListener('click', convertFormula);
   $('clearFormulaImg').addEventListener('click', () => clearImage('formula'));
   $('clearMathText').addEventListener('click', () => {
@@ -1214,6 +1195,23 @@ function updateBtns() {
   label('convertFormula', `Convert Formula → ${FORMATS[outputFormat].name}`);
   label('convertText', `Convert to ${FORMATS[convertTarget].name}`);
 }
+// Tab in the formula box: the example (from the placeholder) that completes the text.
+// Empty → the first one, an untouched example → the next one, otherwise null.
+function exampleFor(text, placeholder) {
+  const examples = placeholder.split('\n').map(l => l.replace(/^\s*e\.g\./, '').trim()).filter(Boolean);
+  const at = examples.indexOf(text);
+  if (at >= 0) return examples[at + 1] || null;
+  return examples.find(x => x.toLowerCase().startsWith(text.toLowerCase())) || null;
+}
+function fillExampleOnTab(e) {
+  if (e.key !== 'Tab' || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || e.isComposing) return;
+  const box = $('mathInput'), example = exampleFor(box.value, box.placeholder);
+  if (!example) return;   // nothing to fill in: Tab moves on as usual
+  e.preventDefault();
+  box.select();
+  document.execCommand('insertText', false, example);   // undoable with ⌘/Ctrl+Z, and fires 'input'
+}
+
 function updateFormulaBtn() { $('convertFormula').disabled = !(state.formula.base64 || $('mathInput').value.trim()); }
 
 // ── Convert: Table ────────────────────────────────────────────────────────────
@@ -2042,7 +2040,7 @@ async function importSheetFile(file) {
   try {
     if (/\.(xls|ods|numbers)$/i.test(file.name)) throw new Error('this format can\'t be read here. Save it as .xlsx or .csv, or copy the cells and paste them.');
     const tables = /\.(xlsx|xlsm)$/i.test(file.name) || /spreadsheetml/.test(file.type)
-      ? SHEET_API.tablesFromXlsx(new Uint8Array(await file.arrayBuffer()))
+      ? await SHEET_API.tablesFromXlsx(new Uint8Array(await file.arrayBuffer()))
       : SHEET_API.tablesFromText(await file.text(), /\.tsv$/i.test(file.name) || /tab-separated/.test(file.type) ? '\t' : undefined);
     if (!tables.length) throw new Error('no table found (a table needs at least 2 rows and 2 columns).');
     await startSheetResult(tables, tables.length > 1 ? `${file.name} · ${tables.length} tables` : file.name);

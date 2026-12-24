@@ -189,7 +189,8 @@
       padding: 4px 12px; border-radius: 5px; cursor: pointer; transition: all 0.15s;
     }
     .seg button.active { background: rgba(124,106,247,0.22); color: var(--text); }
-    .seg button:hover:not(.active) { color: var(--text); }
+    .seg button:hover:not(.active):not(:disabled) { color: var(--text); }
+    .seg button:disabled { opacity: 0.35; cursor: not-allowed; }
 
     /* Convert tab */
     textarea.convert-text { height: clamp(96px, calc(var(--popup-h) * 0.207), 180px); }
@@ -341,6 +342,11 @@
     .sheet.is-editing .sheet-edge { pointer-events: none; }
     body.wide .output-preview { height: clamp(200px, calc(var(--popup-h) * 0.55), 480px); }
     .seg-sm button { padding: 2px 9px; font-size: 10.5px; }
+    :is(body, .col, .history-list, textarea)::-webkit-scrollbar { width: 6px; height: 6px; }
+    :is(body, .col, .history-list, textarea)::-webkit-scrollbar-track { background: transparent; }
+    textarea::-webkit-scrollbar-corner { background: transparent; }
+    :is(body, .col, .history-list, textarea)::-webkit-scrollbar-thumb { background: var(--border2); border-radius: 3px; }
+    :is(body, .col, .history-list, textarea)::-webkit-scrollbar-thumb:hover { background: var(--muted); }
     .output-code::-webkit-scrollbar { width: 3px; }
     .output-code::-webkit-scrollbar-thumb { background: var(--border2); border-radius: 2px; }
 
@@ -528,7 +534,7 @@
           placeholder="e.g.  integral from 0 to infinity of e^(-x^2) dx&#10;     sum of k squared from 1 to n"></textarea>
         <button class="btn-clear-text" id="clearMathText" title="Clear text">✕</button>
       </div>
-      <div class="input-hint">Describe any math expression in plain English.</div>
+      <div class="input-hint">Describe any math expression in plain English. Press Tab to fill in an example.</div>
       <button class="btn-convert amber" id="convertFormula" disabled>Convert Formula → LaTeX</button>
     </div>
 
@@ -628,7 +634,6 @@
   <script src="vendor/katex.min.js"></script>
   <script src="vendor/marked.umd.js"></script>
   <script src="providers.js"></script>
-  <script src="vendor/fflate.min.js"></script>
   <script src="preview.js"></script>
   <script src="guard.js"></script>
   <script src="sheet.js"></script>

@@ -3,9 +3,11 @@
   "name": "LaTeX+ Converter",
   "version": "1.2.0",
   "description": "Convert table and formula images to LaTeX, Markdown or HTML with AI (Claude, GPT, Gemini, Mistral, Grok, DeepSeek & more).",
+  "minimum_chrome_version": "116",
   "permissions": [
     "storage",
-    "clipboardWrite"
+    "clipboardWrite",
+    "contextMenus"
   ],
   "host_permissions": [
     "https://api.anthropic.com/*",
@@ -25,7 +27,7 @@
     "extension_pages": "script-src 'self'; object-src 'self'; connect-src https://api.anthropic.com https://api.openai.com https://generativelanguage.googleapis.com https://api.mistral.ai https://api.x.ai https://api.cohere.ai https://api.deepseek.com https://openrouter.ai https://api.together.xyz https://api.fireworks.ai https://router.huggingface.co https://api.replicate.com"
   },
   "action": {
-    "default_popup": "popup.html",
+    "default_title": "LaTeX+ Converter",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",
