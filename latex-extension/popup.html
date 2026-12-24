@@ -487,7 +487,7 @@
     <div class="tabs">
       <button class="tab active" data-tab="table">⊞ Table</button>
       <button class="tab" data-tab="formula">∑ Formula</button>
-      <button class="tab" data-tab="convert" title="Convert pasted LaTeX, Markdown or HTML to another format">⇄ Convert</button>
+      <button class="tab" data-tab="convert" title="Convert an image or text with any mix of paragraphs, formulas and tables">⇄ Convert</button>
     </div>
 
     <!-- Output format (Table + Formula tabs) -->
@@ -538,11 +538,22 @@
       <button class="btn-convert amber" id="convertFormula" disabled>Convert Formula → LaTeX</button>
     </div>
 
-    <!-- CONVERT TAB: pasted LaTeX ⇄ Markdown -->
+    <!-- CONVERT TAB: an image of anything, or pasted LaTeX / Markdown / HTML / plain text -->
     <div class="panel" id="panel-convert">
+      <div class="dropzone" id="convertDropzone">
+        <input type="file" id="convertImageInput" accept="image/*,.tex,.latex,.md,.markdown,.html,.htm,.txt,.xlsx,.csv,.tsv" />
+        <div class="dropzone-icon">📄</div>
+        <div class="dropzone-text"><strong>Drop or paste</strong> an image with any mix of text, formulas and tables</div>
+        <div class="dropzone-sub">Ctrl+V · drag &amp; drop · click to browse · image, .tex, .md, .html, .txt or spreadsheet</div>
+      </div>
+      <div class="preview-wrap" id="convertPreviewWrap">
+        <img class="preview-img" id="convertPreview" />
+        <button class="btn-clear-img" id="clearConvertImg">✕ Clear</button>
+      </div>
+      <div class="or-divider">OR PASTE TEXT BELOW</div>
       <div class="formula-row">
         <textarea id="convertInput" class="formula-text convert-text" spellcheck="false"
-          placeholder="Paste LaTeX, Markdown or HTML: a table, formulas, or a snippet of a document"></textarea>
+          placeholder="Paste LaTeX, Markdown, HTML or plain text: paragraphs, formulas, tables, or a mix"></textarea>
         <button class="btn-clear-text" id="clearConvertText" title="Clear text">✕</button>
       </div>
       <div class="convert-dir-row">

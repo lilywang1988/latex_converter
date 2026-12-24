@@ -729,11 +729,81 @@ test('Convert tab: HTML is detected and defaults to LaTeX; "From" overrides dete
   assert.match(lastPrompt(), /<h2>\/<h3>/);
 });
 
-test('Convert tab: undetectable text says so', () => {
+test('Convert tab: plain or mixed text is converted as such', async () => {
   freshUI();
   els.convertInput.value = 'just words';
   g('onConvertInputChanged()');
-  assert.match(els.convertDetect.textContent, /Couldn't tell the format; treating it as LaTeX/);
+  assert.match(els.convertDetect.textContent, /Plain text or a mix of formats/);
+  nextResp = anthropicReply('<output>just words</output>');
+  await g('convertText()');
+  assert.match(lastPrompt(), /Convert the following text into Markdown\. It may be plain text, or mix/);
+  assert.strictEqual(store.saved_requests[0].summary, 'Text → Markdown');
+});
+
+const convertUI = () => {
+  const st = freshUI();
+  for (const id of ['convertPreview', 'convertPreviewWrap', 'convertImageInput', 'convertDropzone', 'status']) els[id] = fakeEl(id);
+  g('__setTab')('convert');
+  st.convert.base64 = null;
+  return st;
+};
+
+test('Convert tab: an image is converted whole, before any text; clearing it goes back to the text', async () => {
+  const st = convertUI();
+  st.convert.base64 = 'QUJD'; st.convert.mediaType = 'image/jpeg';
+  els.convertInput.value = '<p>old text</p>';
+  g('onConvertInputChanged()');
+  assert.strictEqual(els.convertText.disabled, false);
+  assert.strictEqual(els.convertFrom.disabled, true);
+  assert.strictEqual(els.convertTo.value, 'markdown', 'the ignored text does not change the target');
+  assert.match(els.convertDetect.textContent, /Everything in the image.*Clear the image to convert the text instead/);
+  nextResp = anthropicReply('<output>## Title\n\nText with $x^2$.</output><note>A photo was left out.</note>');
+  await g('convertText()');
+  const content = JSON.parse(calls.at(-1).init.body).messages[0].content;
+  assert.deepStrictEqual(content[0].source, { type: 'base64', media_type: 'image/jpeg', data: 'QUJD' });
+  assert.match(lastPrompt(), /Convert everything in this image into Markdown/);
+  for (const part of [/reading order/, /pipe table/, /\$\$ block/, /Other markup: headings/]) assert.match(lastPrompt(), part);
+  assert(!lastPrompt().includes('old text'));
+  assert.strictEqual(els.outputCode.textContent, '## Title\n\nText with $x^2$.');
+  assert.strictEqual(els.chatMessages.children.length, 1, 'the note is shown');
+  assert.strictEqual(store.saved_requests[0].summary, 'Image → Markdown');
+  for (const f of ['latex', 'markdown', 'html']) assert(!/[\f\v\b]/.test(g('mixedImagePrompt')(f)), 'control character in prompt');
+
+  g('clearImage')('convert');
+  assert.strictEqual(els.convertFrom.disabled, false);
+  assert.match(els.convertDetect.textContent, /Detected HTML/);
+});
+
+test('images: cut-off parts are to be left out, and the note about them is shown', async () => {
+  for (const f of ['latex', 'markdown', 'html']) {
+    for (const p of [g('tablePrompt')(f), g('formulaImagePrompt')(f, ''), g('mixedImagePrompt')(f)]) {
+      assert.strictEqual(p.split('Leave out anything cut off by an edge').length, 2);
+      assert(!/[\f\v\b]/.test(p), 'control character in prompt');
+    }
+    assert(!/cut off by an edge/.test(g('formulaTextPrompt')(f, 'x') + g('textConversionPrompt')('latex', f, 'x')), 'image rule only');
+  }
+  const st = freshUI();
+  g('__setTab')('table');
+  nextResp = anthropicReply('<output>\\begin{tabular}{c}a\\end{tabular}</output><note>Left out the last row.</note>');
+  await g('convertTable()');
+  assert.strictEqual(els.chatMessages.children.length, 1);
+  st.table.base64 = null; st.formula.base64 = 'QUJD';
+  g('__setTab')('formula');
+  nextResp = anthropicReply('<output>$x$</output><note>Left out the second formula.</note>');
+  await g('convertFormula()');
+  assert.strictEqual(els.chatMessages.children.length, 1);
+  st.formula.base64 = null;
+});
+
+test('Convert tab: a reply cut off by the length limit is an error, not a result', async () => {
+  const st = convertUI();
+  st.convert.base64 = 'QUJD';
+  calls.length = 0; nextResp = anthropicReply('<output>Half a pa');
+  await g('convertText()');
+  assert.match(els.status.textContent, /cut off/);
+  assert.strictEqual(calls.length, 1, 'no pointless retry');
+  assert.strictEqual(store.saved_requests.length, 0);
+  st.convert.base64 = null;
 });
 
 test('output format choice is saved and restored', async () => {
