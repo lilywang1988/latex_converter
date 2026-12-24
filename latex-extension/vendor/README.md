@@ -9,3 +9,6 @@ Bundled locally because Manifest V3 extensions cannot load remote code.
 
 Both are unmodified copies from the npm packages. KaTeX is used with `output: 'mathml'`,
 so no KaTeX CSS or font files are needed; the browser renders the MathML natively.
+
+Both run on the user's computer and send nothing over the network. For how the extension handles data, see
+its [privacy policy (version 1.2.0)](https://docs.google.com/document/d/19myxFDjSQ3GpPSVdLPvmMZSQ39CKWTAB/edit).

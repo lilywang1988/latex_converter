@@ -75,7 +75,7 @@ See [Providers and models](docs/providers.md) for choosing a model, editing keys
 - Spreadsheets are read on your computer. Their contents are sent to the provider only if you then ask the AI for a change.
 - Your current work is cleared when Chrome quits. Your three most recent results, and text typed into the Formula and Convert boxes, stay until they are replaced or you remove the extension.
 
-The [privacy policy](https://docs.google.com/document/d/1pyMi7fEJtGaeAQ9jkw9QhbvjzEk144ND/edit) describes the version in this repository (1.2.0).
+The [privacy policy](https://docs.google.com/document/d/19myxFDjSQ3GpPSVdLPvmMZSQ39CKWTAB/edit) describes the version in this repository (1.2.0).
 
 ## More documentation
 
