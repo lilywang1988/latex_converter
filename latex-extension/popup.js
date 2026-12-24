@@ -1070,6 +1070,11 @@ async function saveKeyForm() {
   await chrome.storage.local.set({ apiKeys: updated, activeKeyId: activeId });
   renderKeySelect(updated, activeId); updateActivePill(updated, activeId);
   closeAddKeyForm();
+  // Asked after saving: Chrome's dialog can close the toolbar popup.
+  if (!await hasProviderAccess(provider)) {
+    showStatus(`"${name}" ${verb}, but Chrome needs your permission to contact ${provider.name}. It will ask again when you convert.`, 'error');
+    return;
+  }
   showStatus(`"${name}" (${provider.name} · ${model || provider.model}) ${verb}.`, 'success'); setTimeout(hideStatus, 2400);
 }
 
@@ -1625,6 +1630,23 @@ async function requestObject(apiKey, history, { format, kind, prev = null, reque
   return r;
 }
 
+// Most providers are optional host permissions, so an update never disables the
+// extension. Chrome asks the first time one is used; the providers in
+// host_permissions are always allowed. Must run soon after a click (Chrome
+// needs a user gesture to show its dialog).
+async function hasProviderAccess(provider) {
+  const permissions = typeof chrome !== 'undefined' && chrome.permissions;
+  if (!permissions || !provider.origin) return true;
+  const wanted = { origins: [provider.origin + '/*'] };
+  if (await permissions.contains(wanted)) return true;
+  try { return await permissions.request(wanted); }
+  catch (_) { return false; }   // no user gesture: the next click asks again
+}
+async function requireProviderAccess(provider) {
+  if (await hasProviderAccess(provider)) return;
+  throw new Error(`Chrome needs your permission to contact ${provider.name}. Try again and choose Allow.`);
+}
+
 async function callAI(keyObj, messages, { system = SYSTEM_PROMPT } = {}) {
   const provider = getProvider(keyObj.provider);
   if (!provider) throw new Error(`Provider "${keyObj.provider}" is not recognised. Click ✎ to choose a provider for this key, or delete it.`);
@@ -1638,6 +1660,7 @@ async function callAI(keyObj, messages, { system = SYSTEM_PROMPT } = {}) {
     messages = withoutImages(messages);
   }
 
+  await requireProviderAccess(provider);
   messages = messages.map(m => ({ role: m.role, content: m.content }));
   const ctx = { provider, model, apiKey: keyObj.value, system };
   let text;
@@ -1714,6 +1737,7 @@ const NON_CHAT_MODEL = /embed|tts|whisper|dall-e|moderation|transcri|realtime|au
 
 async function listModels(provider, apiKey) {
   if (!provider.modelsUrl) throw new Error(`${provider.name} has no model-list API.`);
+  await requireProviderAccess(provider);
   const ctx = { provider, model: '(model list)', apiKey };
   let headers;
   if (provider.format === 'anthropic') {

@@ -1595,9 +1595,105 @@ test('manifest allows every supported provider origin', () => {
   const m = JSON.parse(fs.readFileSync(path.join(EXT, 'manifest.json'), 'utf8'));
   assert(m.description.length <= 132, 'manifest description over 132 chars');
   for (const p of g('PROVIDERS').filter(p => p.supported)) {
-    assert(m.host_permissions.includes(p.origin + '/*'), p.id + ' host_permissions');
+    const hosts = [...m.host_permissions, ...m.optional_host_permissions];
+    assert.strictEqual(hosts.filter(h => h === p.origin + '/*').length, 1, p.id + ' host permission');
     assert(m.content_security_policy.extension_pages.includes(p.origin), p.id + ' CSP');
   }
+});
+
+// A new required host would disable the extension for 1.1.0 users until they accept it.
+test('only the hosts of version 1.1.0 are required; the rest are optional', () => {
+  const m = JSON.parse(fs.readFileSync(path.join(EXT, 'manifest.json'), 'utf8'));
+  assert.deepStrictEqual(m.host_permissions, ['https://api.anthropic.com/*', 'https://api.openai.com/*', 'https://generativelanguage.googleapis.com/*']);
+  assert.strictEqual(m.optional_host_permissions.length, 9);
+});
+
+// ── Optional site access ─────────────────────────────────────────────────────
+async function withPermissions({ granted = [], answer = true }, fn) {
+  const asked = [];
+  sandbox.chrome.permissions = {
+    contains: async ({ origins }) => origins.every(o => granted.includes(o)),
+    request: async ({ origins }) => {
+      asked.push(...origins);
+      if (answer instanceof Error) throw answer;
+      if (answer) granted.push(...origins);
+      return answer;
+    }
+  };
+  try { await fn(asked); } finally { delete sandbox.chrome.permissions; }
+}
+
+test('site access: asked once per provider, before anything is sent', () =>
+  withPermissions({ granted: ['https://api.openai.com/*'] }, async asked => {
+    nextResp = okChat('ok');
+    await call('openai', '', [IMG]);
+    assert.deepStrictEqual(asked, [], 'required host: no question');
+    await call('mistral', '', [IMG]);
+    await call('mistral', '', [IMG]);
+    assert.deepStrictEqual(asked, ['https://api.mistral.ai/*']);
+  }));
+
+test('site access: declined or impossible to ask means nothing is sent', async () => {
+  for (const answer of [false, new Error('must be called during a user gesture')]) {
+    await withPermissions({ answer }, async () => {
+      calls.length = 0; nextResp = okChat('ok');
+      await assert.rejects(call('mistral', '', [IMG]), /Chrome needs your permission to contact Mistral AI/);
+      await assert.rejects(g('listModels')(g('getProvider')('mistral'), 'k'), /Chrome needs your permission/);
+      assert.strictEqual(calls.length, 0);
+    });
+  }
+});
+
+test('site access: the key is saved before Chrome asks, and kept when declined', async () => {
+  store = { apiKeys: [], activeKeyId: null };
+  await withPermissions({ answer: false }, async asked => {
+    const request = sandbox.chrome.permissions.request;
+    let savedFirst = false;
+    sandbox.chrome.permissions.request = o => { savedFirst = store.apiKeys.length === 1; return request(o); };
+    g('openKeyForm')(null);
+    els.newKeyProvider.value = 'mistral'; els.newKeyValue.value = 'abcdefghijklmnopqrstuvwxyz123456';
+    els.newKeyModelSelect.value = '';
+    await g('saveKeyForm()');
+    assert(savedFirst, 'popup may close when Chrome asks');
+    assert.deepStrictEqual(asked, ['https://api.mistral.ai/*']);
+    assert.strictEqual(store.apiKeys[0].provider, 'mistral');
+    assert.match(els.status.textContent, /Chrome needs your permission to contact Mistral AI/);
+  });
+});
+
+test('site access: after declining, every action asks again, and works once allowed', async () => {
+  const table = okChat(TAB('OK')), formula = okChat('\\begin{equation}\nx\n\\end{equation}');
+  const seed = tab => {
+    seedChat([{ id: 1, tab, latex: tab === 'formula' ? '\\begin{equation}\ny\n\\end{equation}' : TAB('OLD'), summary: 's', time: '' }], 1);
+    g('__state')[tab].format = 'latex';
+  };
+  const actions = {
+    'convert table': [table, () => { seed('table'); Object.assign(g('__state').table, { base64: 'AAAA', mediaType: 'image/png' }); }, 'convertTable()'],
+    'convert formula': [formula, () => { seed('formula'); g('__state').formula.base64 = null; els.mathInput.value = 'x'; }, 'convertFormula()'],
+    'convert text': [okChat('hello'), () => { seed('convert'); g('__state').convert.base64 = null; els.convertInput.value = 'hello'; }, 'convertText()'],
+    'follow-up': [table, () => { seed('table'); els.chatInput.value = 'make it bold'; }, 'sendChatMessage()'],
+    'format switch': [okChat('$$x$$'), () => seed('formula'), "switchOutputFormat('markdown')"]
+  };
+  for (const [name, [reply, setup, run]] of Object.entries(actions)) {
+    const opts = { answer: false };
+    await withPermissions(opts, async asked => {
+      setup();
+      store.apiKeys = [{ id: 'k1', name: 'M', value: 'abcdefghijklmnopqrstuvwxyz', provider: 'mistral', model: '' }];
+      nextResp = reply; calls.length = 0;
+      for (const n of [1, 2]) {
+        await g(run);
+        assert.strictEqual(asked.length, n, `${name}: asked on try ${n}`);
+        assert.match(els.status.textContent, /Chrome needs your permission to contact Mistral AI/, name);
+      }
+      assert.strictEqual(calls.length, 0, name + ': nothing sent while declined');
+      const request = sandbox.chrome.permissions.request;
+      sandbox.chrome.permissions.request = async o => { await request(o); return true; };
+      await g(run);
+      assert.strictEqual(asked.length, 3, name + ': asked on try 3');
+      assert(calls.length >= 1 && calls[0].url.startsWith('https://api.mistral.ai/'), name + ': sent once allowed');
+    });
+  }
+  g('__state').table.base64 = null; els.mathInput.value = ''; els.convertInput.value = ''; els.chatInput.value = '';
 });
 
 // ── Run ──────────────────────────────────────────────────────────────────────

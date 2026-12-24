@@ -7,7 +7,9 @@
 //   format        request adapter: 'anthropic' | 'openai' | 'gemini' | 'replicate'
 //   endpoint      full URL of the chat endpoint
 //   modelsUrl     URL that lists the models a key can use ('' = provider has none)
-//   origin        origin that must be in manifest host_permissions + CSP connect-src
+//   origin        origin that must be in manifest optional_host_permissions + CSP connect-src
+//                 (a new entry in host_permissions would disable the extension on update
+//                 until each user accepts it)
 //   models        suggested models, smallest/fastest FIRST — models[0] is the default.
 //                 { id, label, vision } — vision: accepts images (Table tab needs this)
 //   keyPrefixes   known key prefixes (used for auto-detect)

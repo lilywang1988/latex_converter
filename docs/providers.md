@@ -7,6 +7,7 @@
 1. Click **+ Add Key**. The form links to the page where each provider issues keys.
 2. Choose the provider. **Auto-detect** works for keys whose beginning is listed below; choose the others yourself.
 3. Paste the key, pick a model if you like, and click **Save**.
+4. For providers other than Anthropic, OpenAI and Google, Chrome asks whether the extension may contact the provider's site. Choose **Allow**. If you decline, Chrome asks again the next time you use the key.
 
 DeepSeek keys start with `sk-`, like older OpenAI keys, so always choose DeepSeek yourself.
 

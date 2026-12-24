@@ -32,6 +32,7 @@ To update, download the new version over the old one and click **↻** on the ex
 
 - Click the extension's icon, then **+ Add Key**.
 - Choose the provider, paste the key and click **Save**.
+- If Chrome asks whether the extension may contact the provider's site, choose **Allow**. Anthropic, OpenAI and Google don't need this step.
 
 You can skip this step if you only import spreadsheets.
 
@@ -69,11 +70,12 @@ See [Providers and models](docs/providers.md) for choosing a model, editing keys
 ## Privacy
 
 - Your images and text go directly from your browser to the AI provider you chose, and nowhere else. The provider's own privacy terms apply.
+- The extension can contact Anthropic, OpenAI and Google from the start. It can contact any other provider only after you allow it in Chrome.
 - API keys are stored in Chrome's local storage on your computer. They are not encrypted, so don't save keys on a shared computer.
 - Spreadsheets are read on your computer. Their contents are sent to the provider only if you then ask the AI for a change.
 - Your current work is cleared when Chrome quits. Your three most recent results, and text typed into the Formula and Convert boxes, stay until they are replaced or you remove the extension.
 
-The [privacy policy](https://docs.google.com/document/d/1pyMi7fEJtGaeAQ9jkw9QhbvjzEk144ND/edit) was written for the Chrome Web Store version.
+The [privacy policy](https://docs.google.com/document/d/1pyMi7fEJtGaeAQ9jkw9QhbvjzEk144ND/edit) describes the version in this repository (1.2.0).
 
 ## More documentation
 

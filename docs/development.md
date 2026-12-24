@@ -60,6 +60,6 @@ It sends about a dozen follow-ups for a table and a formula in each format, incl
 ## Add a provider
 
 1. Add an entry to `latex-extension/providers.js`. The fields are described at the top of the file.
-2. In `manifest.json`, add its address to both `host_permissions` and `connect-src`.
+2. In `manifest.json`, add its address to both `optional_host_permissions` and `connect-src`. Don't add it to `host_permissions`: Chrome would turn the extension off for existing users until they accept the new permission.
 3. Run the tests. They check that the manifest allows every supported provider.
 4. Add it to the lists in the [README](../README.md) and [Providers and models](providers.md).
