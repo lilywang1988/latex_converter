@@ -28,7 +28,6 @@ const SheetDeps = (() => {
   }
   return require('./preview.js');
 })();
-const getFflate = () => (typeof fflate !== 'undefined' ? fflate : require('./vendor/fflate.min.js'));
 
 /* ── Model helpers ────────────────────────────────────────────────────────── */
 
@@ -828,12 +827,58 @@ const fromDelimited = (text, sep) => { const g = parseDelimited(text, sep); retu
 const colIndex = ref => { const letters = ref.match(/^[A-Z]+/i)[0].toUpperCase(); let n = 0; for (const ch of letters) n = n * 26 + (ch.charCodeAt(0) - 64); return n - 1; };
 const refPos = ref => ({ r: parseInt(ref.match(/\d+$/)[0], 10) - 1, c: colIndex(ref) });
 
+// The XML parts of a zip archive (.xlsx) → { path: text }. Entries come from the
+// central directory at the end of the file; the browser does the decompression.
+// ZIP64 archives keep sizes and offsets that don't fit 32 bits in extra records.
+async function unzipXml(bytes) {
+  const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const u16 = i => view.getUint16(i, true), u32 = i => view.getUint32(i, true), u64 = i => Number(view.getBigUint64(i, true));
+  let end = buf.length - 22;
+  while (end >= 0 && u32(end) !== 0x06054b50) end--;
+  if (end < 0) throw new Error('not a valid .xlsx file.');
+  let count = u16(end + 10), at = u32(end + 16);
+  if (end >= 20 && u32(end - 20) === 0x07064b50) {   // ZIP64: the real values are in a second end record
+    const end64 = u64(end - 12);
+    count = u64(end64 + 32); at = u64(end64 + 48);
+  }
+  const files = {};
+  for (; count > 0; count--) {
+    if (u32(at) !== 0x02014b50) throw new Error('the .xlsx file is damaged.');
+    const method = u16(at + 10), crc = u32(at + 16), extra = at + 46 + u16(at + 28), next = extra + u16(at + 30);
+    const name = await new Response(buf.subarray(at + 46, extra)).text();
+    // ZIP64 extra field (id 1): 64-bit values, in this order, for those marked 0xffffffff.
+    let wide = extra;
+    while (wide < next && u16(wide) !== 1) wide += 4 + u16(wide + 2);
+    wide += 4;
+    const [fullSize, size, local] = [24, 20, 42].map(field => {
+      const v = u32(at + field);
+      if (v !== 0xffffffff || wide + 8 > next) return v;
+      wide += 8;
+      return u64(wide - 8);
+    });
+    at = next + u16(at + 32);
+    if (!/\.(xml|rels)$/i.test(name)) continue;
+    if (method !== 0 && method !== 8) throw new Error('the .xlsx file uses an unsupported compression.');
+    const start = local + 30 + u16(local + 26) + u16(local + 28);
+    const data = buf.subarray(start, start + size);
+    if (!method) { files[name] = await new Response(data).text(); continue; }
+    // Wrapped as gzip (header, data, checksum + size), which also verifies the checksum.
+    const tail = new DataView(new ArrayBuffer(8));
+    tail.setUint32(0, crc, true); tail.setUint32(4, fullSize, true);
+    const gzip = new Blob([new Uint8Array([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]), data, tail]);
+    files[name] = await new Response(gzip.stream().pipeThrough(new DecompressionStream('gzip'))).text()
+      .catch(() => { throw new Error('the .xlsx file is damaged.'); });
+  }
+  return files;
+}
+
 // .xlsx: the visible worksheets, in workbook order → [{ name, model }].
 // Cell text, shared strings (incl. rich text), bold / italic / colour / fill /
 // alignment from the styles, and merged cells. Lines (borders) are not read.
-function xlsxSheets(bytes) {
-  const files = getFflate().unzipSync(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
-  const read = p => { const f = files[p]; return f ? new TextDecoder().decode(f) : null; };
+async function xlsxSheets(bytes) {
+  const files = await unzipXml(bytes);
+  const read = p => files[p] || null;
   const wb = parseTree(read('xl/workbook.xml') || '');
   const relsTree = parseTree(read('xl/_rels/workbook.xml.rels') || '');
   const pathOf = sheet => {
@@ -917,7 +962,7 @@ function xlsxSheetModel(sheet, shared, xfs) {
   return m;
 }
 // The first worksheet as one model (everything on it).
-const fromXlsx = bytes => xlsxSheets(bytes)[0].model;
+const fromXlsx = async bytes => (await xlsxSheets(bytes))[0].model;
 
 /* ── Finding the tables in a spreadsheet ─────────────────────────────────── */
 // A sheet (or a pasted range) can hold several tables, with titles, notes and
@@ -1047,7 +1092,7 @@ function findTables(model, { keepLines = false, keepAlign = false } = {}) {
 }
 
 // The tables in a file or a paste, in reading order (sheet by sheet, top to bottom).
-function tablesFromXlsx(bytes) { return xlsxSheets(bytes).flatMap(sh => findTables(sh.model)); }
+async function tablesFromXlsx(bytes) { return (await xlsxSheets(bytes)).flatMap(sh => findTables(sh.model)); }
 function tablesFromText(text, sep) {
   const grid = parseDelimited(String(text || '').replace(/\n+$/, ''), sep);
   if (!grid.length) return [];

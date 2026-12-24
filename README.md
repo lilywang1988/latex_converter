@@ -21,6 +21,8 @@ The preview is drawn inside the popup in an isolated shadow root. Before it is s
 
 Markdown has no merged cells, colors or border lines, so those are simplified when converting a table to Markdown. HTML is only ever rendered inside the cleaned preview.
 
+**Formula examples.** In the formula text box, press Tab to fill in the example shown, and Tab again for the next one. If you have typed the start of an example, Tab completes it. Otherwise Tab moves to the next control as usual.
+
 ## Refining with follow-ups
 Type a change in **Refine with follow-up** ("add a row", "make the header bold", "add a caption"). Guardrails keep the result to the table or formula only:
 - Every request carries a system prompt, and each follow-up is wrapped with "change only what was asked, return the complete object". Replies put the object in `<output>` and any remark in `<note>`. Remarks are shown in the chat, never in the output.
@@ -52,14 +54,16 @@ On the Table tab, a result made only of tables can be opened as a spreadsheet: s
 
 **Getting the data out:** **Copy cells** copies tab-separated cells that paste straight into Excel or Google Sheets (⌘/Ctrl+C copies the selected range), and **Download .csv** saves the table as a CSV file. **Copy** still copies the code.
 
-The table model, readers and writers are in `latex-extension/sheet.js`, and the grid in `latex-extension/sheet-ui.js`. Excel files are unzipped with [fflate](https://github.com/101arrowz/fflate) (MIT, bundled in `vendor/`).
+The table model, readers and writers are in `latex-extension/sheet.js`, and the grid in `latex-extension/sheet-ui.js`. Excel files are unzipped with the browser's built-in `DecompressionStream`.
 
-## Resizing the popup
-Drag either bottom corner of the popup to resize it, from 340 × 420 up to Chrome's limit of 800 × 600 (double-click a corner to reset; arrow keys work when a corner is focused). The size is remembered. At 640 px wide and above, the popup switches to two columns, inputs on the left and output, chat and history on the right, and the boxes (output, preview, image, text boxes, chat, history) grow with the popup's height.
+## Floating window
+Clicking the toolbar icon opens the converter in its own floating window. Drag it by its title bar to move it, and drag its edges to resize it to any size. It stays open when you click elsewhere, and the size and position are remembered. Clicking the icon again brings it back to the front.
 
-**⧉ Open in its own window** (top right) opens the converter in a normal window that can be any size, beyond the popup's 800 × 600 limit. The window size is remembered, and clicking ⧉ again brings the window back to the front.
+**Prefer the popup attached to the toolbar?** Right-click the extension icon and untick **Open as a floating window**. Drag either bottom corner of the popup to resize it, from 340 × 420 up to Chrome's limit of 800 × 600 (double-click a corner to reset; arrow keys work when a corner is focused). **⧉** moves your work from the popup to the floating window.
 
-**Your work carries over.** The current images, results, follow-up chat, tab and unsent text are kept in Chrome's session storage. They survive the popup closing and move to the window when you click ⧉. They are cleared when Chrome quits and are never synced.
+At 640 px wide and above, the converter switches to two columns, inputs on the left and output, chat and history on the right, and the boxes (output, preview, image, text boxes, chat, history) grow with the height.
+
+**Your work carries over.** The current images, results, follow-up chat, tab and unsent text are kept in Chrome's session storage. They survive closing the window or popup, and move along when you click ⧉. They are cleared when Chrome quits and are never synced.
 
 ## Support APIs
 We try to support as many possible API options as possible. 

@@ -79,7 +79,7 @@ const sandbox = {
 };
 vm.createContext(sandbox);
 // Vendored libraries + preview renderer, loaded the way popup.html loads them.
-for (const f of ['vendor/katex.min.js', 'vendor/marked.umd.js', 'vendor/fflate.min.js', 'preview.js', 'guard.js', 'sheet.js', 'sheet-ui.js']) {
+for (const f of ['vendor/katex.min.js', 'vendor/marked.umd.js', 'preview.js', 'guard.js', 'sheet.js', 'sheet-ui.js']) {
   vm.runInContext(fs.readFileSync(path.join(EXT, f), 'utf8'), sandbox, { filename: f });
 }
 vm.runInContext(
@@ -1368,36 +1368,73 @@ test('dragging the grips resizes and remembers the size', () => {
   assert.deepStrictEqual(JSON.parse(sandbox.localStorage.getItem('popupSize')), { w: 440, h: 580 });
 });
 
-test('⧉ opens the page in its own window, and refocuses it next time', async () => {
-  const created = [], updated = [];
-  let closed = 0, alive = new Set();
-  sandbox.chrome.runtime = { getURL: p => 'chrome-extension://id/' + p };
-  sandbox.chrome.windows = {
-    create: async o => { created.push(o); const id = 40 + created.length; alive.add(id); return { id }; },
-    update: async (id, o) => { if (!alive.has(id)) throw new Error('No window with id: ' + id); updated.push([id, o]); }
-  };
+test('⧉ in the toolbar popup hands its session to the window and closes', async () => {
+  const sent = [], area = {};
+  let closed = 0, reply = { ok: true };
+  sandbox.chrome.runtime = { sendMessage: async m => { sent.push(m.type); return reply; } };
+  sandbox.chrome.storage.session = { set: async o => { Object.assign(area, o); } };
   sandbox.window = { close: () => { closed++; } };
-  sandbox.localStorage.removeItem('ownWindow');
-
   await g('openInWindow()');
+  assert.deepStrictEqual(sent, ['openWindow']);
+  assert(area.sessionHandoff.from, 'an open window is told to take over');
+  assert.strictEqual(closed, 1);
+  reply = { error: 'nope' };
+  await assert.rejects(g('openInWindow()'), /nope/);
+  assert.strictEqual(closed, 1, 'stays open when the window could not be opened');
+  delete sandbox.window; delete sandbox.chrome.storage.session; delete sandbox.chrome.runtime;
+});
+
+test('toolbar icon: floating window by default, reused, reopened in place; the menu switches to the popup', async () => {
+  const on = {}, listen = k => ({ addListener: f => { on[k] = f; } });
+  const local = {}, created = [], updated = [], popups = [], menus = [];
+  let open = [], offScreen = false;
+  const chrome = {
+    storage: { local: { get: async k => (k in local ? { [k]: local[k] } : {}), set: async o => { Object.assign(local, o); } } },
+    runtime: { getURL: p => 'chrome-extension://id/' + p, getContexts: async () => open,
+      onInstalled: listen('installed'), onStartup: listen('startup'), onMessage: listen('message') },
+    action: { setPopup: async o => { popups.push(o.popup); }, onClicked: listen('click') },
+    contextMenus: { removeAll: async () => {}, create: o => { menus.push(o); }, onClicked: listen('menu') },
+    windows: {
+      create: async o => { if (offScreen && 'left' in o) throw new Error('Invalid value for bounds'); created.push({ ...o }); },
+      update: async (id, o) => { updated.push([id, { ...o }]); }
+    }
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(EXT, 'background.js'), 'utf8'), { chrome });
+  await on.installed();
+  assert.strictEqual(popups.at(-1), '', 'no attached popup, so the click opens the window');
+  assert.strictEqual(menus[0].checked, true);
+
+  const base = { url: 'chrome-extension://id/popup.html?window', type: 'popup', focused: true };
+  await Promise.all([on.click(), on.click()]);
+  assert.deepStrictEqual(created, [{ ...base, width: 1000, height: 760 }], 'a double click opens one window');
+
+  open = [{ windowId: 7 }];
+  await on.click();
   assert.strictEqual(created.length, 1);
-  assert.deepStrictEqual({ ...created[0] }, { url: 'chrome-extension://id/popup.html?window', type: 'popup', focused: true, width: 1000, height: 760 });
-  assert.strictEqual(closed, 1, 'toolbar popup closes');
+  assert.deepStrictEqual(updated, [[7, { state: 'normal', focused: true }]]);
 
-  // Second click: focuses the existing window instead of opening another.
-  await g('openInWindow()');
-  assert.strictEqual(created.length, 1);
-  assert.deepStrictEqual(updated.map(([id, o]) => [id, { ...o }]), [[41, { focused: true }]]);
+  open = []; local.windowBounds = { width: 700, height: 500, left: 30, top: 40 };
+  await on.click();
+  assert.deepStrictEqual(created[1], { ...base, ...local.windowBounds });
+  offScreen = true;
+  await on.click();
+  assert.deepStrictEqual(created[2], { ...base, width: 1000, height: 760 }, 'a spot on a missing display is dropped');
 
-  // Window was closed: opens a new one, at the remembered size.
-  alive.clear();
-  g('saveWindowInfo')({ w: 1300, h: 900 });
-  await g('openInWindow()');
-  assert.strictEqual(created.length, 2);
-  assert.strictEqual(created[1].width, 1300);
-  assert.strictEqual(created[1].height, 900);
-  assert.strictEqual(JSON.parse(sandbox.localStorage.getItem('ownWindow')).id, 42);
-  delete sandbox.window;
+  await on.menu({ menuItemId: 'floatingWindow', checked: false });
+  assert.strictEqual(popups.at(-1), 'popup.html');
+  await on.startup();
+  assert.strictEqual(popups.at(-1), 'popup.html', 'the choice is kept');
+  const manifest = JSON.parse(fs.readFileSync(path.join(EXT, 'manifest.json'), 'utf8'));
+  assert.strictEqual(manifest.action.default_popup, undefined);
+  assert(manifest.permissions.includes('contextMenus'));
+});
+
+test('Tab in the formula box fills in or completes an example, else moves on', () => {
+  const html = fs.readFileSync(path.join(EXT, 'popup.html'), 'utf8');
+  const placeholder = html.match(/id="mathInput"[^>]*placeholder="([^"]*)"/)[1].replace(/&#10;/g, '\n');
+  const [a, b] = ['integral from 0 to infinity of e^(-x^2) dx', 'sum of k squared from 1 to n'];
+  const next = t => g('exampleFor')(t, placeholder);
+  assert.deepStrictEqual(['', a, b, 'Sum of', 'my own text'].map(next), [a, b, null, b, null]);
 });
 
 test('session snapshot carries images, results, chat and tab, storing each image once', () => {

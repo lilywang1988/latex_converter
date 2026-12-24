@@ -7,7 +7,7 @@ const path = require('path');
 const EXT = path.join(__dirname, '..', 'latex-extension');
 globalThis.katex = require(path.join(EXT, 'vendor', 'katex.min.js'));
 const S = require(path.join(EXT, 'sheet.js'));
-const fflate = require(path.join(EXT, 'vendor', 'fflate.min.js'));
+const { gzipSync } = require('zlib');
 
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
@@ -256,9 +256,34 @@ test('lines: HTML <table border> and the border shorthand', () => {
 });
 
 // ── .xlsx ────────────────────────────────────────────────────────────────────
-function makeXlsx() {
+// A minimal zip archive: the first entry stored, the rest deflated. With zip64, sizes
+// and offsets are written the ZIP64 way (as for archives over 4 GB).
+function zip(files, { zip64 = false } = {}) {
+  const u16 = v => { const b = Buffer.alloc(2); b.writeUInt16LE(v); return b; };
+  const u32 = v => { const b = Buffer.alloc(4); b.writeUInt32LE(v); return b; };
+  const u64 = v => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(v)); return b; };
+  const MAX = 0xffffffff, locals = [], central = [];
+  let offset = 0;
+  Object.entries(files).forEach(([path, bytes], i) => {
+    const gz = gzipSync(bytes);   // 10-byte header, deflated data, checksum, size
+    const name = Buffer.from(path), method = i ? 8 : 0, data = method ? gz.subarray(10, -8) : Buffer.from(bytes);
+    const head = [u16(0), u16(method), u32(0), gz.subarray(-8, -4)];
+    const local = Buffer.concat([u32(0x04034b50), u16(45), ...head, u32(data.length), u32(bytes.length), u16(name.length), u16(0), name, data]);
+    const extra = zip64 ? Buffer.concat([u16(0x5455), u16(1), Buffer.alloc(1), u16(1), u16(24), u64(bytes.length), u64(data.length), u64(offset)]) : Buffer.alloc(0);
+    central.push(Buffer.concat([u32(0x02014b50), u16(45), u16(45), ...head, u32(zip64 ? MAX : data.length), u32(zip64 ? MAX : bytes.length),
+      u16(name.length), u16(extra.length), u16(0), u16(0), u16(0), u32(0), u32(zip64 ? MAX : offset), name, extra]));
+    locals.push(local);
+    offset += local.length;
+  });
+  const dir = Buffer.concat(central), n = central.length;
+  const end64 = zip64 ? [u32(0x06064b50), u64(44), u16(45), u16(45), u32(0), u32(0), u64(n), u64(n), u64(dir.length), u64(offset),
+    u32(0x07064b50), u32(0), u64(offset + dir.length), u32(1)] : [];
+  const end = [u32(0x06054b50), u16(0), u16(0), u16(zip64 ? 0xffff : n), u16(zip64 ? 0xffff : n), u32(zip64 ? MAX : dir.length), u32(zip64 ? MAX : offset), u16(0)];
+  return new Uint8Array(Buffer.concat([...locals, dir, ...end64, ...end]));
+}
+function makeXlsx(opts) {
   const enc = s => new TextEncoder().encode(s);
-  return fflate.zipSync({
+  return zip({
     '[Content_Types].xml': enc('<?xml version="1.0"?><Types/>'),
     'xl/workbook.xml': enc('<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>'),
     'xl/_rels/workbook.xml.rels': enc('<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>'),
@@ -270,11 +295,11 @@ function makeXlsx() {
       '<row r="3"><c r="A3" t="s"><v>3</v></c><c r="B3"><v>0.30000000000000004</v></c></row>' +
       '<row r="4"><c r="A4" t="inlineStr"><is><t>Merged</t></is></c></row>' +
       '</sheetData><mergeCells count="1"><mergeCell ref="A4:B4"/></mergeCells></worksheet>')
-  });
+  }, opts);
 }
 
-test('.xlsx: first sheet, shared strings (incl. rich text), numbers, bold/colour, merges', () => {
-  const m = S.fromXlsx(makeXlsx());
+test('.xlsx: first sheet, shared strings (incl. rich text), numbers, bold/colour, merges', async () => {
+  const m = await S.fromXlsx(makeXlsx());
   assert.deepStrictEqual(texts(m), [['Activity', '5sec'], ['Sedentary', '305'], ['Tea & milk', '0.3'], ['Merged', null]]);
   assert.strictEqual(m.rows[0].header, true);
   const b1 = m.rows[0].cells[1];
@@ -374,11 +399,11 @@ test('a pasted range (HTML, Excel / Google Sheets): tables split at empty rows, 
   assert.strictEqual(ts[1].cols[1].align, 'right', 'numbers right-aligned');
 });
 
-test('.xlsx: tables from every visible sheet; a merged title row is left out', () => {
+test('.xlsx: tables from every visible sheet; a merged title row is left out', async () => {
   const enc = s => new TextEncoder().encode(s);
   const sheet = rows => enc('<?xml version="1.0"?><worksheet><sheetData>' + rows + '</sheetData>' + '</worksheet>');
   const c = (ref, v) => (typeof v === 'number' ? `<c r="${ref}"><v>${v}</v></c>` : `<c r="${ref}" t="inlineStr"><is><t>${v}</t></is></c>`);
-  const bytes = fflate.zipSync({
+  const bytes = zip({
     'xl/workbook.xml': enc('<workbook xmlns:r="r"><sheets><sheet name="A" sheetId="1" r:id="rId1"/><sheet name="Hidden" sheetId="2" state="hidden" r:id="rId2"/><sheet name="B" sheetId="3" r:id="rId3"/></sheets></workbook>'),
     'xl/_rels/workbook.xml.rels': enc('<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Target="worksheets/sheet3.xml"/></Relationships>'),
     'xl/worksheets/sheet1.xml': enc('<?xml version="1.0"?><worksheet><sheetData>' +
@@ -388,9 +413,21 @@ test('.xlsx: tables from every visible sheet; a merged title row is left out', (
     'xl/worksheets/sheet2.xml': sheet(`<row r="1">${c('A1', 'secret')}${c('B1', 'x')}</row><row r="2">${c('A2', 1)}${c('B2', 2)}</row>`),
     'xl/worksheets/sheet3.xml': sheet(`<row r="2">${c('B2', 'Name')}${c('C2', 'Age')}</row><row r="3">${c('B3', 'Bo')}${c('C3', 7)}</row>`)
   });
-  const ts = S.tablesFromXlsx(bytes);
+  const ts = await S.tablesFromXlsx(bytes);
   assert.deepStrictEqual(ts.map(texts), [[['Year', 'Total'], ['2025', '10']], [['k', 'v'], ['x', '1']], [['Name', 'Age'], ['Bo', '7']]]);
-  assert.strictEqual(S.xlsxSheets(bytes).length, 2, 'the hidden sheet is skipped');
+  assert.strictEqual((await S.xlsxSheets(bytes)).length, 2, 'the hidden sheet is skipped');
+});
+
+test('.xlsx: ZIP64 archives read the same', async () => {
+  assert.deepStrictEqual(plain(await S.fromXlsx(makeXlsx({ zip64: true }))), plain(await S.fromXlsx(makeXlsx())));
+});
+
+test('.xlsx: a file that is not a zip, is cut short or is damaged is an error', async () => {
+  const bad = makeXlsx(), at = Buffer.from(bad).indexOf('xl/worksheets/sheet1.xml') + 'xl/worksheets/sheet1.xml'.length;
+  bad[at + 20] ^= 0xff;
+  await assert.rejects(S.xlsxSheets(bad), /damaged/);
+  await assert.rejects(S.xlsxSheets(new Uint8Array([1, 2, 3])), /not a valid \.xlsx/);
+  await assert.rejects(S.xlsxSheets(makeXlsx().slice(0, -30)), /not a valid \.xlsx/);
 });
 
 test('several tables: written stacked, read back; packages listed once', () => {
@@ -484,10 +521,12 @@ test('cell text: unicode math and ASCII comparisons become math in LaTeX', () =>
 });
 
 // ── Run ──────────────────────────────────────────────────────────────────────
+(async () => {
 let failed = 0;
 for (const t of tests) {
-  try { t.fn(); console.log('  ✓ ' + t.name); }
+  try { await t.fn(); console.log('  ✓ ' + t.name); }
   catch (e) { failed++; console.log('  ✗ ' + t.name + '\n    ' + (e.stack || e).toString().split('\n').slice(0, 6).join('\n    ')); }
 }
 console.log(`\n${tests.length - failed}/${tests.length} passed`);
 process.exit(failed ? 1 : 0);
+})();
